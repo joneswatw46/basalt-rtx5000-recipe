@@ -5,7 +5,8 @@ case "${PROFILE:-baseline}" in
   baseline) default_dir="$here/basalt" ;;
   interleave) default_dir="$here/basalt-interleave" ;;
   adaptive) default_dir="$here/basalt-adaptive" ;;
-  *) echo "PROFILE must be baseline, interleave or adaptive" >&2; exit 2 ;;
+  wake) default_dir="$here/basalt-wake" ;;
+  *) echo "PROFILE must be baseline, interleave, adaptive or wake" >&2; exit 2 ;;
 esac
 src=${BASALT_DIR:-"$default_dir"}
 model=$(realpath -- "${MODEL:?Set MODEL to a .basalt file}")

@@ -48,6 +48,35 @@ python3 request.py 32 | curl -fsSN http://127.0.0.1:8080/v1/chat/completions \
 
 [request.py](request.py) reproduces the original Traditional Chinese inputs with the local alias. The expected visible answer is `H3Q7,X9L2,P4V8`. Start a fresh server for each cold measurement. Use 32, 64, 128 or 256 with the default launch. For 512 or 1024, stop the previous process and launch with `CONTEXT=524288 ./start.sh` or `CONTEXT=1048576 ./start.sh` respectively. The larger runs test single-request capacity. Six simultaneous million-token requests were never tested.
 
+## Wake for mixed workloads
+
+**Try Wake when short chats arrive while long prompts are being read.** It cut the short chat’s time to first output from 1,402 to 794 ms versus 4K interleave. Across the four streams already generating, the largest gap fell from 456 to 440 ms. Mixed throughput rose 2.5%. The default baseline still had the lowest mixed p99 event gap.
+
+![Wake comparison. Short TTFT fell to 794 ms and mixed p99 was 26.5 ms.](figures/wake.png)
+
+Wake adds [a scheduling patch](wake.patch) on top of [adaptive](adaptive.patch). With three or more streams generating, the server keeps mixed reads on a 4,096-row grid. With one or two it can still use 2,048 rows at startup or under admission pressure. While admitting a prompt of at least 4,096 tokens, the control loop checks for shorter requests after 100 ms of silence if a yield callback is available. This caps a single wait. It leaves the progress deadline intact. The build verifies the resulting source tree `23d7628c6face919b73fb3e5a8db2822f67d2b54`.
+
+```bash
+unset BASALT_DIR
+PROFILE=wake ./build.sh
+PROFILE=wake ./start.sh
+```
+
+Use [the same streaming procedure](#run-the-comparison) with fresh processes in AFB, FBA, BAF order. In this independent set A is baseline, F is 4K interleave and B is Wake. Every run used the same warm-up sequence as the adaptive experiment, with zero measured stream cache hits. All profiles passed three two-turn coding trials and 24 vision tool checks each. The chart uses client-side event gaps and includes grading in task times. With three trials, tail estimates are noisy. Compare profiles within each set.
+
+| Submitted | Peak running | Baseline tok/s | Interleave tok/s | Wake tok/s |
+|---|---|---|---|---|
+| 1 | 1 | 321.2 | 320.4 | 318.4 |
+| 2 | 2 | 452.6 | 470.2 | 455.5 |
+| 4 | 4 | 593.6 | 588.4 | 609.7 |
+| 6 | 6 | 703.9 | 701.0 | 701.6 |
+| 9 | 6 | 511.6 | 512.7 | 518.9 |
+| Mixed | 6 | 449.3 | 440.0 | 451.1 |
+
+At nine requests, the median of the three slowest starts pooled across three trials fell from 1,590 ms on interleave to 1,544 ms on Wake. The median worst event gap rose from 1,689 to 1,829 ms and Jain’s fairness index fell from 0.962 to 0.954. Wake’s slowest first output by trial was 1,544, 2,015 and 1,721 ms. TTFT includes queueing and prefill. Separate queue times and concurrent per-request engine timings were unavailable. No stream errors or KV preemptions were observed.
+
+[54 batches](data/wake-batches.csv) · [252 individual streams](data/wake-streams.csv) · [18 coding turns](data/wake-coding.csv)
+
 ## Adaptive prefill and Mistral 5 attention
 
 **Choose adaptive for faster short replies during a long read. Keep the default if frequent pauses hurt your workload.** In this test the short chat started in 752 ms versus 1,401 ms on interleave. The largest pause on the four existing streams fell from 457 to 421 ms, but pauses became more frequent. The mixed p99 event gap rose from 22.8 to 222.3 ms. With nine requests, p95 time to first output also rose from 1,584 to 1,744 ms.

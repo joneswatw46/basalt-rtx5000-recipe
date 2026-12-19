@@ -1,0 +1,111 @@
+diff --git a/serve/engine/process_control.py b/serve/engine/process_control.py
+index 8a4a4972e3799b3ca168a2273c4fcb85d5ca293f..de6ca19db1231a0c0833ac1cf4c26e7d667bb75c 100644
+--- a/serve/engine/process_control.py
++++ b/serve/engine/process_control.py
+@@ -218,7 +218,7 @@ class ProgressPump:
+     def _batch(self) -> float:
+         return self.batch_progress() if callable(self.batch_progress) else float(self.batch_progress)
+ 
+-    def next(self):
++    def next(self, wait_cap: float = 0.5):
+         while True:
+             now = self.clock.now()
+             if self.expiring and not self.clock.expired(now, self._batch()):
+@@ -232,7 +232,7 @@ class ProgressPump:
+                 except queue.Empty:
+                     raise DeadlinePassed from None
+             try:
+-                return self.lines.get(timeout=self.clock.wait(now, self._batch()))
++                return self.lines.get(timeout=self.clock.wait(now, self._batch(), wait_cap))
+             except queue.Empty:
+                 if self.clock.expired(now, self._batch()):
+                     self.expiring, self.drained = True, 0
+@@ -511,12 +511,13 @@ class EngineControl:
+     def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0):
+         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
+         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
+-        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
+-        beside the slots' windows sends no progress line."""
++        as well whenever the consumer comes back). Check for a shorter waiter every 100 ms during silent
++        long admissions. This only caps one queue wait and never renews the progress deadline."""
+         stopped = False
+         proc, lines = getattr(self, "proc", None), self.lines
+         clock = ProgressDeadline(self.silence_s, prompt_len)
+         pump = ProgressPump(lines, clock, lambda: getattr(self, "batch_progress", 0.0))
++        wait_cap = 0.1 if idle is not None and prompt_len >= 4096 else 0.5
+         beat = time.monotonic()
+         lp = None                                        # the P line of the next T line (logprobs)
+         detach_cancel = _attach_wake(cancel, lines)
+@@ -530,7 +531,7 @@ class EngineControl:
+                     self._send("STOP")
+                     stopped = True
+                 try:
+-                    line = pump.next()
++                    line = pump.next(wait_cap)
+                 except DeadlinePassed:
+                     self._ctl_erred = True
+                     raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
+diff --git a/serve/tests/test_progress_watchdog.py b/serve/tests/test_progress_watchdog.py
+index 04f9c99f48446cfcc562bcfbf5d4c7340fb2cc5a..6e78d4bf823f018659ada8c10a337d2f25372101 100644
+--- a/serve/tests/test_progress_watchdog.py
++++ b/serve/tests/test_progress_watchdog.py
+@@ -328,6 +328,19 @@ class ControlReaderTest(unittest.TestCase):
+         eng._batch_timeout = lambda proc, what: (_ for _ in ()).throw(EngineSilent(what))
+         return eng
+ 
++    def test_long_admission_wait_cap(self):
++        for length, callback, cap in [(4095, True, 0.5), (4096, True, 0.1), (4096, False, 0.5)]:
++            lines = mock.Mock()
++            lines.get.side_effect = [queue.Empty, "BADM 1 1"]
++            eng = self._engine(lines)
++            eng._ctl_mode = "batch"
++            idle = mock.Mock() if callback else None
++            list(eng._control(threading.Event(), lambda t: None, idle=idle, prompt_len=length))
++            self.assertEqual(lines.get.call_args_list, [mock.call(timeout=cap)] * 2)
++            if callback:
++                idle.assert_called_once_with()
++            self.assertEqual(eng._ctl_result, ("badm", True, False))
++
+     def test_a_continuous_backlog_of_unchanged_lines_still_expires(self):
+         clock = FakeClock()
+         lines = FakeQueue(endless="INFO waiting", tick=0.2, clock=clock)
+diff --git a/src/program/serve/prompt_window.hpp b/src/program/serve/prompt_window.hpp
+index 22c0b1292976f9762636c78e9089f7f702fce5fb..89e93f74d7b2ba0ede44a859fcdd506320aa0f11 100644
+--- a/src/program/serve/prompt_window.hpp
++++ b/src/program/serve/prompt_window.hpp
+@@ -105,10 +105,15 @@ struct PromptGridSlice {
+ template <class Slots>
+ int mixed_grid(int normal, int startup, bool more, const Slots& slots) {
+     if (startup <= 0 || startup >= normal || normal % startup != 0) return normal;
+-    if (more) return startup;
+-    for (const auto& s : slots)
+-        if (s.active && s.produced < 16) return startup;
+-    return normal;
++    // Every extra slice interrupts every active stream. Bound this cost at high fan-out.
++    int active = 0;
++    bool starting = more;
++    for (const auto& s : slots) {
++        if (!s.active) continue;
++        if (++active >= 3) return normal;
++        starting = starting || s.produced < 16;
++    }
++    return active && starting ? startup : normal;
+ }
+ 
+ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, bool slot_idle, int prompt_cache) {
+diff --git a/tests/program/batch_plan_test.cpp b/tests/program/batch_plan_test.cpp
+index 40e8bc5545647bba69fb4e7619c944d247fce1b7..7b2e8248d65ec2ff8074dbe25351acd74a0e5cc5 100644
+--- a/tests/program/batch_plan_test.cpp
++++ b/tests/program/batch_plan_test.cpp
+@@ -278,6 +278,11 @@ int run_batch_plan_test() {
+     check(mixed_grid(4096, 2048, true, lanes) == 2048, "pending admission");
+     lanes[1].produced = 15;
+     check(mixed_grid(4096, 2048, false, lanes) == 2048, "startup");
++    lanes.push_back({true, 80});
++    check(mixed_grid(4096, 2048, false, lanes) == 2048, "two streams during startup");
++    lanes[0].active = true;
++    check(mixed_grid(4096, 2048, true, lanes) == 4096, "three streams retain standard grid");
++    check(mixed_grid(4096, 2048, true, std::vector<Stream>{}) == 4096, "no active stream");
+     check(mixed_grid(4096, 0, true, lanes) == 4096 && mixed_grid(4096, 3000, true, lanes) == 4096,
+           "disabled or incompatible subgrid");
+     check(basalt::program::serve::plan_prompt_grid(2048, 9000, true, true, 4096, 0, 8192).end == 4096,

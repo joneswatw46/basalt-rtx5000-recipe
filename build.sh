@@ -5,7 +5,8 @@ case "${PROFILE:-baseline}" in
   baseline) default_dir="$here/basalt" ;;
   interleave) default_dir="$here/basalt-interleave" ;;
   adaptive) default_dir="$here/basalt-adaptive" ;;
-  *) echo "PROFILE must be baseline, interleave or adaptive" >&2; exit 2 ;;
+  wake) default_dir="$here/basalt-wake" ;;
+  *) echo "PROFILE must be baseline, interleave, adaptive or wake" >&2; exit 2 ;;
 esac
 src=${BASALT_DIR:-"$default_dir"}
 base=e013a79b3a598630784c716f058a0db1185e9f2e
@@ -20,9 +21,13 @@ git apply --index "$here/basalt-v0.9.0.patch"
 if [[ ${PROFILE:-baseline} == interleave ]]; then
   git apply --index "$here/interleave.patch"
   [[ $(git write-tree) == 1ebd07fe9ba31e0a79045e26d716c16ad59270f9 ]]
-elif [[ ${PROFILE:-baseline} == adaptive ]]; then
+elif [[ ${PROFILE:-baseline} == adaptive || ${PROFILE:-baseline} == wake ]]; then
   git apply --index "$here/adaptive.patch"
   [[ $(git write-tree) == 8ad360639b42186a8aff7b513c8cb47aaa042f06 ]]
+  if [[ $PROFILE == wake ]]; then
+    git apply --index "$here/wake.patch"
+    [[ $(git write-tree) == 23d7628c6face919b73fb3e5a8db2822f67d2b54 ]]
+  fi
 fi
 uv sync --frozen
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
