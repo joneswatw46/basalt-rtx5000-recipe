@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-src=${BASALT_DIR:-"$here/basalt"}
+case "${PROFILE:-baseline}" in
+  baseline) default_dir="$here/basalt" ;;
+  interleave) default_dir="$here/basalt-interleave" ;;
+  *) echo "PROFILE must be baseline or interleave" >&2; exit 2 ;;
+esac
+src=${BASALT_DIR:-"$default_dir"}
 base=e013a79b3a598630784c716f058a0db1185e9f2e
 tree=2149ff3ae19093ab2390250a9f9eac4abbfd1fee
 [[ ! -e "$src" ]] || { echo "Choose a new BASALT_DIR" >&2; exit 1; }
@@ -11,6 +16,10 @@ cd "$src"
 git apply --check "$here/basalt-v0.9.0.patch"
 git apply --index "$here/basalt-v0.9.0.patch"
 [[ $(git write-tree) == "$tree" ]]
+if [[ ${PROFILE:-baseline} == interleave ]]; then
+  git apply --index "$here/interleave.patch"
+  [[ $(git write-tree) == 1ebd07fe9ba31e0a79045e26d716c16ad59270f9 ]]
+fi
 uv sync --frozen
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=120 -DBASALT_MODELS=mistral5 \

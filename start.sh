@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-src=${BASALT_DIR:-"$here/basalt"}
+case "${PROFILE:-baseline}" in
+  baseline) default_dir="$here/basalt" ;;
+  interleave) default_dir="$here/basalt-interleave" ;;
+  *) echo "PROFILE must be baseline or interleave" >&2; exit 2 ;;
+esac
+src=${BASALT_DIR:-"$default_dir"}
 model=$(realpath -- "${MODEL:?Set MODEL to a .basalt file}")
 key=$(realpath -- "${KEY_FILE:?Set KEY_FILE to a private API key file}")
 [[ -s "$model" && -s "$key" ]] || { echo "Missing model or API key" >&2; exit 1; }

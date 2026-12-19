@@ -2,3 +2,9 @@
 *.basalt
 *.key
 .env
+
+/basalt-interleave/
+__pycache__/
+*.request
+*.sse
+*.batch

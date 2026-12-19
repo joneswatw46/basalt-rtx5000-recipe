@@ -48,6 +48,49 @@ python3 request.py 32 | curl -fsSN http://127.0.0.1:8080/v1/chat/completions \
 
 [request.py](request.py) reproduces the original Traditional Chinese inputs with the local alias. The expected visible answer is `H3Q7,X9L2,P4V8`. Start a fresh server for each cold measurement. Use 32, 64, 128 or 256 with the default launch. For 512 or 1024, stop the previous process and launch with `CONTEXT=524288 ./start.sh` or `CONTEXT=1048576 ./start.sh` respectively. The larger runs test single-request capacity. Six simultaneous million-token requests were never tested.
 
+## Optional mixed-workload experiment
+
+Keep the baseline for general use. The [interleave patch](interleave.patch) lets active streams resume after up to 4,096 prompt rows instead of 16,384. Solo text reads keep their original grid. Six slots, context, weights, speculation, sampling and vision stay unchanged. The tested source revision was `94333a981`, tree `1ebd07fe9ba31e0a79045e26d716c16ad59270f9`. The tested engine SHA-256 was `8e84d752a8a10e980a8dc3e46fdd0699570844c379162065ee8ee9bf6d065ee5`.
+
+![Mixed workload. Short request TTFT fell from 3105 to 1404 ms. The worst gap on existing streams fell from 1635 to 457 ms.](figures/mixed.png)
+
+The tradeoff is more frequent pauses. Across all six streams the median worst gap fell from 1,635 to 1,017 ms, while p99 rose from 20.73 to 26.64 ms. The long request took 6.53 s instead of 5.98 s. Mixed throughput fell 2.2%. A separate two-turn coding check passed three times on each build, but median time through grading rose from 20.76 to 23.00 s. This profile failed the overall speed criterion.
+
+![Aggregate throughput for 1, 2, 4, 6 and 9 requests](figures/concurrency.png)
+
+Six-request throughput was effectively flat. With nine simultaneous requests, at most six ran concurrently. Median TTFT improved slightly, but batch p95 TTFT increased from 1,747 to 1,926 ms. Three repetitions give limited precision, particularly in the tail.
+
+| Requests | Peak running | TTFT p50 (ms) | SSE gap p95 (ms) | SSE gap p99 (ms) | Batch (s) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 1 | 56.94 → 56.59 | 8.83 → 8.79 | 9.53 → 9.49 | 0.80 → 0.81 |
+| 2 | 2 | 96.96 → 55.98 | 12.18 → 12.18 | 12.67 → 12.68 | 1.11 → 1.11 |
+| 4 | 4 | 194.01 → 196.62 | 17.38 → 17.25 | 19.72 → 18.27 | 1.73 → 1.72 |
+| 6 | 6 | 292.68 → 286.89 | 22.02 → 21.90 | 24.54 → 23.37 | 2.19 → 2.19 |
+| 9 | 6 | 304.71 → 297.05 | 21.84 → 21.63 | 71.34 → 75.01 | 4.51 → 4.47 |
+
+### Run the comparison
+
+Use the same model and key as above. Stop the other server before starting each trial. With `BASALT_DIR` unset, the optional build uses its own directory. For the baseline omit `PROFILE=interleave` on both commands.
+
+```bash
+unset BASALT_DIR
+PROFILE=interleave ./build.sh
+PROFILE=interleave ./start.sh
+```
+
+From a second shell with the same exported `KEY_FILE`, use a fresh output directory for each trial.
+
+```bash
+recipe="$PWD"
+mkdir trial-01 && cd trial-01
+python3 "$recipe/stream.py"
+python3 "$recipe/stats.py"
+```
+
+We alternated baseline and interleave in AB, BA, AB order on one GPU, restarting between runs. The service was warm from prior checks. All measured prompts had zero cached tokens. The loopback client used greedy sampling and disabled reasoning for these synthetic streams. Every uniform request reached 256 output tokens. The mixed test started four 1,024-token streams, waited for output from all four, then submitted a long prompt with 32,768 repeated words and a short chat 100 ms later. Output limits were 256 and 128 respectively.
+
+[All 36 batches](data/stream.csv) include API token counts for input and cache, per-request effective rates, Jain’s fairness index and time to first nonempty output event. Rates include waiting and prefill. Aggregate throughput divides API completion tokens by the interval from first send to last completion. Gaps pool consecutive nonempty SSE events within each stream. An event can carry multiple tokens. Quantiles use nearest rank per batch, then the median across trials. The mixed short request is last in the `first` array. `decode_stall` covers the four original streams. `peak` covers the entire trial in MiB. Running and queued are independent maxima sampled from status about every 50 ms. The raw queue counter transiently exceeded the submitted count in one trial, so use the client count for load. No measured stream failed or reported KV preemption.
+
 ## What changed
 
 - CUDA kernels wait for the producer before reading the per-window plan and gate/up results. The patch also extends the ordering audit.

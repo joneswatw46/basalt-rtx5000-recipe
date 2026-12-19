@@ -1,0 +1,26 @@
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index b8c8752b07454b85bbf01ec158fda9cec53bea34..989cd2f0cc32488328cccd95d69ef87362967f7f 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -30,8 +30,9 @@
+ namespace basalt::models::mistral5 {
+
+ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+-/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
+-/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
++/// Keep the full prompt buffer for isolated reads. During decode, return to the
++/// serving loop every 4096 rows so other slots can advance between slices.
++constexpr int kInterleaveRows = 4096;
+ constexpr int kGridRows = 16384;
+
+ /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
+@@ -163,7 +164,8 @@ public:
+     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
+     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
++    int prefill_window_rows() const override { return m_.slots() > 1 ? kInterleaveRows : 0; }
++    int prefill_alone_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                model::ImageGrid& grid) override;
