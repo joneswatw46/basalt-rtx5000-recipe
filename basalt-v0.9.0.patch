@@ -1,0 +1,923 @@
+diff --git a/cmake/artifact_tools.cmake b/cmake/artifact_tools.cmake
+index 343cdc77dca0a26f92a60ba253a03b952da35761..efdf8f47709140bb6b99d7a7164bfe257af71c3d 100644
+--- a/cmake/artifact_tools.cmake
++++ b/cmake/artifact_tools.cmake
+@@ -106,11 +106,18 @@ if(BUILD_TESTING)
+     add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
+     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
+     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
+-    # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
+-    if(BASALT_MODEL_QWEN4EXP)
++    # and every selected Qwen4 / Mistral 5 kernel's SASS against tools/pdl_order.allow (no GPU)
++    if(BASALT_MODEL_QWEN4EXP OR BASALT_MODEL_MISTRAL5)
++      set(_pdl_objects $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile>)
++      if(BASALT_MODEL_QWEN4EXP)
++        list(APPEND _pdl_objects $<TARGET_OBJECTS:model_qwen4exp_kernels>)
++      endif()
++      if(BASALT_MODEL_MISTRAL5)
++        list(APPEND _pdl_objects $<TARGET_OBJECTS:mistral5_kernels>)
++      endif()
++      # These targets also compile host-only .cpp objects, which cuobjdump rejects (no fatbin).
+       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
+-               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
+-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
++               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump "$<FILTER:${_pdl_objects},EXCLUDE,[.]cpp[.]o$>"
+                COMMAND_EXPAND_LISTS)
+       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
+     endif()
+diff --git a/cmake/programs.cmake b/cmake/programs.cmake
+index c818da4c9f7e8ac2a8903add773d103d42099cbe..0246ac6c1afabd567cfbae24cf2ce98d04ae4bec 100644
+--- a/cmake/programs.cmake
++++ b/cmake/programs.cmake
+@@ -107,7 +107,7 @@ if(BUILD_TESTING)
+   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
+   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
+                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
+-                 src/program/tokenizer/unicode_flags.cpp)
++                 src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_cased.cpp)
+   if(BASALT_MODEL_DEEPSEEK41)
+     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
+     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
+diff --git a/cmake/tests_host.cmake b/cmake/tests_host.cmake
+index 9f7078c3214a0411b20698186182c4be040a9469..e4aea00c87ce965a866211ecfb73778fd5d3dfd9 100644
+--- a/cmake/tests_host.cmake
++++ b/cmake/tests_host.cmake
+@@ -340,6 +340,13 @@ target_link_libraries(respell_bound_test PRIVATE serve_shared warnings)
+ basalt_embed_manifest(respell_bound_test)
+ basalt_cpu_test(NAME respell_bound_test COMMAND respell_bound_test)
+ set_tests_properties(respell_bound_test PROPERTIES TIMEOUT 60)
++# SessionRequest::prepare_image over contiguous image pads and mismatch checks (CPU only)
++add_executable(prepare_image_test tests/program/prepare_image_test.cpp)
++target_include_directories(prepare_image_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
++target_link_libraries(prepare_image_test PRIVATE serve_shared warnings)
++basalt_embed_manifest(prepare_image_test)
++basalt_cpu_test(NAME prepare_image_test COMMAND prepare_image_test)
++set_tests_properties(prepare_image_test PROPERTIES TIMEOUT 60)
+ set_tests_properties(protocol_lines_test PROPERTIES TIMEOUT 60)
+ add_executable(auto_plan_test tests/program/auto_plan_test.cpp)
+ target_link_libraries(auto_plan_test PRIVATE engine_session warnings)
+diff --git a/docs/models/mistral5.md b/docs/models/mistral5.md
+index 4eceebb5b98a76a184328d38600daeee3495a479..b72ddddefc5aa7d3d7c2b9de2dba1593c387cd8f 100644
+--- a/docs/models/mistral5.md
++++ b/docs/models/mistral5.md
+@@ -82,6 +82,9 @@ layer on a 32 GB card), placed by the shared expert tier.
+ - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
+   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
+   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
++  By default (`--kv-pool on`) slots share one context's cells. Long conversations can preempt each other.
++  `--kv-pool full` holds the cell and state pages for every slot at `--max-context` from startup. This leaves less room
++  for expert copies. Startup fails without virtual memory management or enough memory. Numeric floors are unsupported.
+   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
+   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+ - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
+diff --git a/serve/models/mistral5.py b/serve/models/mistral5.py
+index 55e543012cf81294d8d9e22b91ff2ff6c7273610..1822baf9d936afe314be17448336ccde3f1e2e65 100644
+--- a/serve/models/mistral5.py
++++ b/serve/models/mistral5.py
+@@ -16,6 +16,7 @@ block, its breaks and its end included).
+ from __future__ import annotations
+ 
+ import json
++import os
+ 
+ from serve import frontend
+ from serve.frontend import Event, ToolCall
+@@ -115,6 +116,16 @@ class Mistral5Template:
+                 ctl(SYSTEM)
+                 for p in _text(m.get("content")):
+                     data(p or "")
++                if first == 0 and tools and os.environ.get("BASALT_MISTRAL5_AGENT_CHECKS") == "1":
++                    if users and None in _text(messages[users[0]].get("content")):
++                        data("\n\nBefore acting, check all explicit constraints, including allowed values "
++                             "and invalid inputs. On each turn, follow the requested response format. "
++                             "When a tool call is required, issue the actual tool call, even on a repeat "
++                             "turn. Do not substitute its arguments as plain text.")
++                    else:
++                        data("\n\nCheck the requirements before answering. For enumerated inputs, compare "
++                             "each allowed value explicitly using strict equality. Verify exact literals "
++                             "and test both allowed and disallowed values.")
+                 ctl(SYSTEM_END)
+             elif role == "user":
+                 if not head_done:
+diff --git a/serve/tests/test_mistral5_agent_checks.py b/serve/tests/test_mistral5_agent_checks.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..721b60cb310497405adcf20d2f0c7695cae567aa
+--- /dev/null
++++ b/serve/tests/test_mistral5_agent_checks.py
+@@ -0,0 +1,29 @@
++"""Opt-in tool instructions must not change plain chats or move image markers."""
++import os
++import unittest
++from unittest.mock import patch
++
++from serve.models.mistral5 import Mistral5Template
++
++
++class AgentChecks(unittest.TestCase):
++    @patch.dict(os.environ, BASALT_MISTRAL5_AGENT_CHECKS="0")
++    def test_scope_and_history(self):
++        render = Mistral5Template().render
++        tools = [{"name": "lookup", "parameters": {"type": "object"}}]
++        system = {"role": "system", "content": "Original"}
++        user = {"role": "user", "content": "Task"}
++        pictures = {"role": "user", "content": [{"type": "image"}] * 3}
++        plain = render([system, user])
++        bare = render([user], tools)
++        original = render([system, user], tools)
++        os.environ["BASALT_MISTRAL5_AGENT_CHECKS"] = "1"
++        self.assertEqual(render([system, user]), plain)
++        self.assertEqual(render([user], tools), bare)
++        self.assertNotEqual(render([system, user], tools), original)
++        output = render([system, pictures], tools)
++        self.assertIn("Original", output)
++        self.assertIn("actual tool call", output)
++        self.assertIn("[IMG][IMG][IMG]", output)
++        history = render([system, user, {"role": "assistant", "content": "ok"}, pictures], tools)
++        self.assertTrue(history.startswith(render([system, user], tools)))
+diff --git a/serve/tests/test_mistral5_vision.py b/serve/tests/test_mistral5_vision.py
+index 1d49c70eb6a7e6719395404a15825c13d921fef9..8a79666eeaf9bfb7e7fb5c8b9899b5649b7633af 100644
+--- a/serve/tests/test_mistral5_vision.py
++++ b/serve/tests/test_mistral5_vision.py
+@@ -79,6 +79,22 @@ class Pictures(unittest.TestCase):
+         self.assertEqual(self.pads(), 15)
+         self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
+ 
++    def test_adjacent_pictures_in_one_message_expand_contiguously(self):
++        self.chat([self.picture({"type": "text", "text": "Attached:"},
++                                {"type": "image_url", "image_url": {"url": URL}},
++                                {"type": "image_url", "image_url": {"url": URL + "AA"}})])
++        pad = self.tok.encode(IMAGE, parse_special=True)[0]
++        self.assertEqual(self.pads(), 15)
++        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
++        first = self.engine.last_prompt.index(pad)
++        self.assertEqual(self.engine.last_prompt[first:first + 15], [pad] * 15)
++
++    def test_consecutive_image_only_user_messages(self):
++        self.chat([self.picture({"type": "image_url", "image_url": {"url": URL}}),
++                   self.picture({"type": "image_url", "image_url": {"url": URL + "AA"}})])
++        self.assertEqual(self.pads(), 15)
++        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
++
+     def test_a_picture_in_a_later_turn(self):
+         self.chat([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
+                    self.picture({"type": "image_url", "image_url": {"url": URL}}, {"type": "text", "text": "this?"})])
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index c3a7b85f848d0ff7ec9b33df05feb5f08d01022a..fec14de106d47e2698e776a201ac1a5107fc9c6b 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -434,13 +434,16 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
+ // A gateless expert's squared ReLU, then the q8_1 blocks: entry e's up rows [0, n_ff / 2) are in gate, the rest in up
+ // (each [entries][n_ff / 2], the gate/up kernels run over the rows as two halves); h = relu(cap tanh(u / cap))^2 in fp32.
+ template<bool PDL>
+-__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+-                                                                 const int32_t* __restrict__ grp_start,
+-                                                                 const int32_t* __restrict__ n_groups, int n_ff, float cap,
+-                                                                 block_q8_1* __restrict__ hq) {
+-    if constexpr (PDL) pdl_trigger();
++__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* gate, const float* up,
++                                                                 const int32_t* grp_start, const int32_t* n_groups,
++                                                                 int n_ff, float cap, block_q8_1* __restrict__ hq) {
++    if constexpr (PDL) {
++        pdl_trigger();
++        // Keep both the per-window plan and the gate/up results behind the acquire. Read-only
++        // __restrict__ inputs can otherwise become non-coherent loads hoisted across the wait.
++        pdl_wait();
++    }
+     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+-    if constexpr (PDL) pdl_wait();
+     const int half = n_ff / 2;
+     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+          i += (long long) gridDim.x * blockDim.x) {
+diff --git a/src/models/mistral5/kv_budget.hpp b/src/models/mistral5/kv_budget.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e390bd50f02dccdc89c53ee6913e7eeae28c0b4
+--- /dev/null
++++ b/src/models/mistral5/kv_budget.hpp
+@@ -0,0 +1,31 @@
++// Mistral 5 maps one interleaved cell range and one fixed state range per slot.
++#pragma once
++
++#include "basalt/core/kv_floor.hpp"
++
++namespace basalt::models::mistral5 {
++
++constexpr uint64_t kSlotGraphs = 64ull << 20;
++
++struct KvBudget {
++    uint64_t cells;
++    uint64_t pool;
++    uint64_t placement;
++    uint64_t hold;
++};
++
++inline bool kv_budget(int64_t floor, uint64_t slots, uint64_t context_bytes, uint64_t slot, uint64_t gran, KvBudget& b) {
++    if (!floor) {
++        // Elastic: one context, a rounding allowance per slot and just the first slot's state beside the experts.
++        const uint64_t cells = context_bytes + slots * (4ull << 20);
++        b = {cells, cells + slots * slot, cells + slot, 0};
++        return true;
++    }
++    if (floor != core::kKvFloorFull || !gran) return false;
++    const uint64_t cells = slots * core::kv_pages(context_bytes, gran);
++    const uint64_t pages = cells + slots * core::kv_pages(slot - kSlotGraphs, gran);
++    b = {cells, pages, pages + slots * kSlotGraphs, pages};
++    return true;
++}
++
++}  // namespace basalt::models::mistral5
+diff --git a/src/models/mistral5/kv_budget_test.cpp b/src/models/mistral5/kv_budget_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a41fa9916a91bfd2f358431968d5c8cf5d02eac
+--- /dev/null
++++ b/src/models/mistral5/kv_budget_test.cpp
+@@ -0,0 +1,27 @@
++// Test the placement and the physical pages independently of a GPU.
++#include "kv_budget.hpp"
++#include "basalt/core/kv_pool.hpp"
++
++#include <cstdio>
++
++int main() {
++    using namespace basalt::models::mistral5;
++    constexpr uint64_t mib = 1ull << 20, gran = 2 * mib;
++    constexpr uint64_t context = 262144ull * 6608, slot = 137 * mib + kSlotGraphs;
++    constexpr auto full = basalt::core::kKvFloorFull;
++    KvBudget b{};
++    if (!kv_budget(0, 6, context, slot, 0, b) || b.hold || b.cells != context + 24 * mib ||
++        b.pool != b.cells + 6 * slot || b.placement != b.cells + slot) return 1;
++    if (kv_budget(123, 6, context, slot, gran, b) || kv_budget(full, 6, context, slot, 0, b)) return 2;
++    // The fixed state rounds up to 138 MiB. Graph memory stays outside the reservoir.
++    if (!kv_budget(full, 6, context, slot, gran, b) || b.cells != 6 * context ||
++        b.hold != 6 * (context + 138 * mib) || b.pool != b.hold || b.placement != b.hold + 6 * kSlotGraphs) return 3;
++    basalt::core::KvPool pool;
++    pool.set_budget(b.pool);
++    for (int i = 0; i < 6; ++i)
++        if (!pool.take(context + 138 * mib)) return 4;
++    if (pool.free() || pool.take(1)) return 5;
++    if (!kv_budget(full, 1, context + 1, slot, gran, b) || b.cells != context + gran ||
++        b.hold != context + gran + 138 * mib) return 6;
++    std::puts("mistral5_kv_budget_test: passed");
++}
+diff --git a/src/models/mistral5/mistral5.cmake b/src/models/mistral5/mistral5.cmake
+index 442cb34a8c97f6f2a85b198831e176d74671341a..944f5948d23e3f111d101881fe41cc6bb90c7786 100644
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -15,6 +15,10 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session
+   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+ 
+ if(BUILD_TESTING)
++  add_executable(mistral5_kv_budget_test src/models/mistral5/kv_budget_test.cpp)
++  target_include_directories(mistral5_kv_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(mistral5_kv_budget_test PRIVATE warnings)
++  basalt_cpu_test(NAME mistral5_kv_budget_test COMMAND mistral5_kv_budget_test)
+   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
+   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index f69dc775897419080628608350ea5fa084f24c39..1502ba9c74f3c88fc9498caf22df6b6df72e5d8b 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -4,6 +4,7 @@
+ #include "models/mistral5/model.hpp"
+ 
+ #include "models/mistral5/experts.hpp"
++#include "models/mistral5/kv_budget.hpp"
+ #include "models/mistral5/prompt.hpp"
+ #include "models/mistral5/session_internal.hpp"
+ 
+@@ -12,6 +13,7 @@
+ #include "basalt/core/loader.hpp"
+ #include "basalt/core/mapped_table.hpp"
+ #include "basalt/core/start_refusal.hpp"
++#include "basalt/core/vmm.hpp"
+ #include "basalt/kernels/elementwise.hpp"
+ #include "basalt/kernels/mx_screen.hpp"
+ #include "basalt/kernels/iq_kernels.hpp"
+@@ -393,25 +395,31 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+     program::log_vram_reserve("basalt mistral5", reserve);
+     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
+-    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
+     slots_ = std::max(1, req.sessions);
+     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
+-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
+-    // the expert tier's slots when the card is short (Session::ensure).
+-    const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+-    kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
+-    const uint64_t need = cells + slot_bytes(g, mtp_) + batch_bytes(g, batch_rows_, want) + kModuleRoom;
++    const bool full = req.kv_floor == core::kKvFloorFull;
++    const uint64_t gran = full && core::vmm::supported() ? core::vmm::granularity() : 0;
++    KvBudget budget{};
++    if (!kv_budget(req.kv_floor, slots_, cell_bytes(g, kv_, mtp_) * (uint64_t) want, slot_bytes(g, mtp_), gran, budget))
++        return fail(full ? "--kv-pool full needs virtual memory management" : "--kv-pool: use on or full for Mistral 5");
++    kv_pool_.pool.set_budget(budget.pool);
++    const uint64_t need = budget.placement + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+     reserve_mib_ = reserve.mib;
+     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+-                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
++                      slots_, slots_ > 1 ? "s" : "", (double) budget.pool / 1048576.0, (double) budget.cells / 1048576.0,
+                       (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+     if (need + (uint64_t) reserve.mib * kMiB > free_b)
+         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
+                                                             " MiB, " + std::to_string(free_b >> 20) +
+-                                                            " MiB available; lower --max-context or use --kv int8")};
++                                                            (full ? " MiB available; lower --max-running or --max-context, or use --kv-pool on"
++                                                                  : " MiB available; lower --max-context or use --kv int8"))};
+     ctx_ = want;
+     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
++    if (full) {
++        if (!kv_pool_.hold_floor(budget.hold, err)) return fail("--kv-pool full: " + err);
++        basalt::log::info("basalt mistral5", "--kv-pool full: %d x %lld positions, %.0f MiB held from start",
++                          slots_, (long long) want, (double) budget.hold / kMiB);
++    }
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
+diff --git a/src/models/mistral5/session.cpp b/src/models/mistral5/session.cpp
+index dae0e0015c5d10d82dca9e79e8dd0f2ebd370e66..cb6e32e716d53bfe1d4141bfeeefbfee90bf2cab 100644
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+ #include "models/mistral5/experts.hpp"
++#include "models/mistral5/kv_budget.hpp"
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <algorithm>
+@@ -171,7 +172,7 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+ }
+ 
+ uint64_t slot_bytes(const Geometry& g, bool mtp) {
+-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
++    return fixed_bytes(g, mtp) + kSlotGraphs;
+ }
+ 
+ // The batched drafter's rows (BatchScratch::dr), `rows` at most.
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index bef55a0dd342315e77987a188e3c3537f3e56c72..ca37124a52cf7164806d73ac394acbb9c6b43be9 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -39,7 +39,8 @@ Flow SessionRequest::admit_room() {
+     return Flow::next;
+ }
+ 
+-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
++// Each picture's (or video group's) rows from the request's embeddings file take `hdr[1]` pad tokens in the prompt;
++// models without an image-start marker may place adjacent pictures in one contiguous pad run.
+ Flow SessionRequest::prepare_image() {
+     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
+     if (!geni) return Flow::proceed;
+@@ -62,20 +63,25 @@ Flow SessionRequest::prepare_image() {
+         int32_t hdr[5] = {};
+         if (manifest) {
+             std::string handle;
+-            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
++            int c = EOF;
++            while ((c = std::fgetc(ef)) != EOF && c != '\n') {
+                 if (handle.size() >= 256) { bad = "bad media manifest"; break; }
+                 handle.push_back((char) c);
+             }
+             if (!bad.empty()) break;
++            if (c == EOF && handle.empty()) { bad = "the prompt and its images do not match"; break; }
+             if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
++            if (b.n_rows < 1) { bad = "bad media manifest"; break; }
+             hdr[1] = b.n_rows;
+         } else {
+-            if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
++            const size_t got = std::fread(hdr, sizeof(int32_t), 5, ef);
++            if (got == 0 && std::feof(ef)) { bad = "the prompt and its images do not match"; break; }
++            if (got != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+                 (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
+         }
+         int64_t run = 0;
+         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
+-        if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
++        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
+         b.at = i;
+         if (!manifest) {
+             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
+@@ -94,7 +100,7 @@ Flow SessionRequest::prepare_image() {
+         blocks_.push_back(std::move(b));
+         i += run;
+     }
+-    if (bad.empty() && manifest && std::fgetc(ef) != EOF) bad = "extra media manifest records";
++    if (bad.empty() && std::fgetc(ef) != EOF) bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
+     if (ef != nullptr) std::fclose(ef);
+     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
+     if (!bad.empty()) {
+diff --git a/tests/program/flag_table_test.py b/tests/program/flag_table_test.py
+index ded11d7bb942a143e29a0d32f88e94d1024b0d62..8256746de1922d78fde9f48e088753c849d531e7 100644
+--- a/tests/program/flag_table_test.py
++++ b/tests/program/flag_table_test.py
+@@ -49,8 +49,19 @@ CASES = [
+     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+-    ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
++    ("-", ["--max-running", "2"], None, "max_running=2"),                             # unavailable on single-slot models
+     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
++    ("mistral5", ["--max-running", "2", "--max-context", "262144", "--kv", "int8", "--spec", "4"], None, "max_running=2"),
++    ("mistral5", ["--max-running", "6"], None, "batch=6"),
++    ("mistral5", ["--max-running", "6", "--max-context", "262144", "--kv-pool", "full"], None, "kv_floor=-1"),
++    ("mistral5", ["--serve", "--max-running", "6", "--max-context", "262144", "--kv", "fp8", "--spec", "4",
++                  "--vision"], None, "vision_in_engine=true"),
++    ("mistral5", ["--drafter", "dflash2"], 2, "unknown argument: --drafter"),
++    ("mistral5", ["--spec", "0"], None, "spec=0"),
++    ("mistral5", ["--spec", "4", "--kv", "fp8"], None, "spec=4"),
++    ("mistral5", ["--max-context", "262144", "--kv", "int8"], None, 'kv="int8"'),
++    ("qwen4exp", ["--max-running", "6", "--kv", "int8", "--drafter", "dflash2", "--spec", "8"], None,
++     'qwen4exp.drafter="dflash2"'),
+     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
+     ("-", ["--max-new"], 2, "--max-new needs a value"),
+ ]
+diff --git a/tests/program/prepare_image_test.cpp b/tests/program/prepare_image_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..55f9cd7200b74dd3f87298573d27c320893e0e16
+--- /dev/null
++++ b/tests/program/prepare_image_test.cpp
+@@ -0,0 +1,311 @@
++// tests/program/prepare_image_test.cpp - SessionRequest::prepare_image and prompt read over contiguous image pads
++// (CPU only): adjacent images without a separator token succeed in both legacy .sve and SVM1 manifest formats and
++// across mixed-image prefill, while pad-count mismatches, extra records, mixed pad types, and trailing pads fail.
++#include "session_runtime.hpp"
++
++#include "basalt/core/conversation_cache.hpp"
++
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <vector>
++
++using namespace basalt::program::serve;
++
++namespace {
++
++int g_fail = 0;
++#define CHECK(c)                                                                         \
++    do {                                                                                 \
++        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
++    } while (0)
++
++constexpr int32_t kEos = 2;
++constexpr int32_t kImagePad = 10;
++constexpr int32_t kVideoPad = 11;
++constexpr int32_t kEmbd = 4;
++
++struct RecordedEmbed {
++    int64_t pos = 0;
++    int n_rows = 0;
++    float first = 0.0f;
++};
++
++struct FakeSession final : basalt::model::ModelSession {
++    bool mixed = false;
++    std::vector<RecordedEmbed> embeds;
++    std::vector<RecordedEmbed> mixed_spans;
++    int prefill_calls = 0;
++    int decode_calls = 0;
++
++    bool prefill_mixed_images() const override { return mixed; }
++    basalt::model::Result set_logit_bias(const float*) override { return {}; }
++
++    basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
++                                             basalt::model::ImageGrid) override {
++        ++prefill_calls;
++        embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f});
++        return {};
++    }
++
++    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
++        ++prefill_calls;
++        for (int i = 0; i < req.n_images; ++i) {
++            const auto& sp = req.images[i];
++            mixed_spans.push_back({sp.pos, sp.n_rows, sp.rows && sp.n_rows > 0 ? sp.rows[0] : 0.0f});
++        }
++        return {};
++    }
++
++    basalt::model::Result decode_window(const basalt::model::DecodeRequest& req) override {
++        ++decode_calls;
++        if (req.next_token) *req.next_token = kEos;
++        return {};
++    }
++};
++
++struct FakeModel final : basalt::model::LoadedModel {
++    basalt::model::ModelDesc d{};
++    FakeModel() {
++        d.n_vocab = 64;
++        d.n_embd = kEmbd;
++    }
++    const basalt::model::ModelDesc& desc() const override { return d; }
++    basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
++                               std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
++    basalt::model::Result attach(const basalt::model::LoadRequest&,
++                                 std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
++};
++
++struct Harness {
++    basalt::program::CommonOptions opts;
++    basalt::core::ModelFile model_file;
++    std::string err;
++    basalt::model::Started started;
++    FakeSession* sess = nullptr;
++    std::unique_ptr<SessionRuntime> rt;
++
++    explicit Harness(bool mixed = false, int64_t video_pad = -1) {
++        opts.max_context = 256;
++        opts.prompt_cache = 0;
++        opts.vision = true;
++        opts.image_pad_id = kImagePad;
++        opts.video_pad_id = video_pad;
++        opts.eos_ids = {kEos};
++        started.model = std::make_unique<FakeModel>();
++        auto s = std::make_unique<FakeSession>();
++        s->mixed = mixed;
++        sess = s.get();
++        started.sessions.push_back(std::move(s));
++        rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
++        rt->policy.emplace(1, 0.03, false, false);
++        rt->conversations = basalt::core::ConversationCache(1 << 20, 4);
++    }
++
++    Flow run_geni(const std::filesystem::path& path, const std::vector<int64_t>& ids) {
++        std::string line = "GENI 1 " + path.string() + " ";
++        for (size_t i = 0; i < ids.size(); ++i) {
++            if (i > 0) line.push_back(',');
++            line += std::to_string(ids[i]);
++        }
++        rt->line = std::move(line);
++        SessionRequest req(*rt);
++        return req.execute();
++    }
++};
++
++void write_sve(const std::filesystem::path& path, const std::vector<std::pair<int32_t, float>>& records) {
++    std::ofstream out(path, std::ios::binary);
++    for (const auto& [n_rows, val] : records) {
++        const int32_t hdr[5] = {kEmbeddingsMagic, n_rows, 0, 0, kEmbd};
++        out.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
++        std::vector<float> rows((size_t) n_rows * (size_t) kEmbd, val);
++        out.write(reinterpret_cast<const char*>(rows.data()), (std::streamsize) (rows.size() * sizeof(float)));
++    }
++}
++
++void write_manifest(const std::filesystem::path& path, const std::vector<std::string>& handles) {
++    std::ofstream out(path, std::ios::binary);
++    out << "SVM1\n";
++    for (const std::string& h : handles) out << h << "\n";
++}
++
++std::string put_block(SessionRuntime& rt, int n_rows, float val, uint64_t hash) {
++    Block b;
++    b.n_rows = n_rows;
++    b.hash = hash;
++    b.rows = std::make_shared<std::vector<float>>((size_t) n_rows * (size_t) kEmbd, val);
++    return rt.media_cache.put(std::move(b));
++}
++
++}  // namespace
++
++int main() {
++    const std::filesystem::path dir =
++        std::filesystem::temp_directory_path() / "basalt_prepare_image_test";
++    std::filesystem::create_directories(dir);
++    struct Cleanup {
++        std::filesystem::path p;
++        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
++    } cleanup{dir};
++
++    // 1. Legacy .sve: two adjacent images with no separator token between them.
++    {
++        const auto sve = dir / "adj.sve";
++        write_sve(sve, {{4, 1.0f}, {6, 2.0f}});
++        Harness h;
++        const std::vector<int64_t> ids = {1, 3, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 4, 5};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->decode_calls == 1);
++        CHECK(h.rt->req_imgs.size() == 2);
++        if (h.rt->req_imgs.size() == 2) {
++            CHECK(h.rt->req_imgs[0].start == 2);
++            CHECK(h.rt->req_imgs[1].start == 6);
++            CHECK(h.rt->req_imgs[0].hash != h.rt->req_imgs[1].hash);
++        }
++        CHECK(h.sess->embeds.size() == 2);
++        if (h.sess->embeds.size() == 2) {
++            CHECK(h.sess->embeds[0].pos == 2 && h.sess->embeds[0].n_rows == 4 && h.sess->embeds[0].first == 1.0f);
++            CHECK(h.sess->embeds[1].pos == 6 && h.sess->embeds[1].n_rows == 6 && h.sess->embeds[1].first == 2.0f);
++        }
++    }
++
++    // 2. SVM1 manifest: two adjacent images resolved through MediaCache.
++    {
++        const auto man = dir / "adj.svm";
++        Harness h;
++        const std::string h1 = put_block(*h.rt, 4, 3.0f, 0x1111);
++        const std::string h2 = put_block(*h.rt, 6, 4.0f, 0x2222);
++        write_manifest(man, {h1, h2});
++        const std::vector<int64_t> ids = {1, 3, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 4, 5};
++        CHECK(h.run_geni(man, ids) == Flow::next);
++        CHECK(h.sess->decode_calls == 1);
++        CHECK(h.rt->req_imgs.size() == 2);
++        if (h.rt->req_imgs.size() == 2) {
++            CHECK(h.rt->req_imgs[0].start == 2 && h.rt->req_imgs[0].hash == 0x1111);
++            CHECK(h.rt->req_imgs[1].start == 6 && h.rt->req_imgs[1].hash == 0x2222);
++        }
++        CHECK(h.sess->embeds.size() == 2);
++        if (h.sess->embeds.size() == 2) {
++            CHECK(h.sess->embeds[0].pos == 2 && h.sess->embeds[0].n_rows == 4 && h.sess->embeds[0].first == 3.0f);
++            CHECK(h.sess->embeds[1].pos == 6 && h.sess->embeds[1].n_rows == 6 && h.sess->embeds[1].first == 4.0f);
++        }
++    }
++
++    // 3. Mixed-image prefill path with two adjacent images.
++    {
++        const auto sve = dir / "adj_mixed.sve";
++        write_sve(sve, {{4, 5.0f}, {6, 6.0f}});
++        Harness h(/*mixed=*/true);
++        const std::vector<int64_t> ids = {1, 3, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 4, 5};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->decode_calls == 1);
++        CHECK(h.sess->mixed_spans.size() == 2);
++        if (h.sess->mixed_spans.size() == 2) {
++            CHECK(h.sess->mixed_spans[0].pos == 2 && h.sess->mixed_spans[0].n_rows == 4 && h.sess->mixed_spans[0].first == 5.0f);
++            CHECK(h.sess->mixed_spans[1].pos == 6 && h.sess->mixed_spans[1].n_rows == 6 && h.sess->mixed_spans[1].first == 6.0f);
++        }
++    }
++
++    // 4. Legacy .sve: extra pads in prompt beyond the records are rejected before prefill.
++    {
++        const auto sve = dir / "one.sve";
++        write_sve(sve, {{4, 1.0f}});
++        Harness h;
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 10, 4};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++
++    // 5. SVM1 manifest: extra pads in prompt beyond the manifest records are rejected before prefill.
++    {
++        const auto man = dir / "one.svm";
++        Harness h;
++        const std::string h1 = put_block(*h.rt, 4, 1.0f, 0x3333);
++        write_manifest(man, {h1});
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 10, 4};
++        CHECK(h.run_geni(man, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++
++    // 6. Fewer pads than the second record expects (4 + 5 pads for 4 + 6 rows) is rejected.
++    {
++        const auto sve = dir / "short_second.sve";
++        write_sve(sve, {{4, 1.0f}, {6, 2.0f}});
++        Harness h;
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 10, 10, 10, 10, 10, 4};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++
++    // 7. Extra record in manifest or legacy .sve after all prompt pads is rejected.
++    {
++        const auto man = dir / "extra.svm";
++        Harness h;
++        const std::string h1 = put_block(*h.rt, 4, 1.0f, 0x4444);
++        const std::string h2 = put_block(*h.rt, 6, 2.0f, 0x5555);
++        write_manifest(man, {h1, h2});
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 4};
++        CHECK(h.run_geni(man, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++    {
++        const auto sve = dir / "extra.sve";
++        write_sve(sve, {{4, 1.0f}, {6, 2.0f}});
++        Harness h;
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 4};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++
++    // 8. Prompt ending with pad is still rejected.
++    {
++        const auto sve = dir / "trailing.sve";
++        write_sve(sve, {{4, 1.0f}});
++        Harness h;
++        const std::vector<int64_t> ids = {1, 10, 10, 10, 10};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++
++    // 9. Adjacent image pad and video pad: a single block cannot span across pad types,
++    // while separate image and video blocks at exact boundaries succeed.
++    {
++        const auto sve = dir / "img_vid_bad.sve";
++        write_sve(sve, {{4, 1.0f}});
++        Harness h(/*mixed=*/false, kVideoPad);
++        const std::vector<int64_t> ids = {1, kImagePad, kImagePad, kImagePad, kVideoPad, 4};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->prefill_calls == 0);
++        CHECK(h.sess->decode_calls == 0);
++    }
++    {
++        const auto sve = dir / "img_vid_ok.sve";
++        write_sve(sve, {{3, 1.0f}, {2, 2.0f}});
++        Harness h(/*mixed=*/false, kVideoPad);
++        const std::vector<int64_t> ids = {1, kImagePad, kImagePad, kImagePad, kVideoPad, kVideoPad, 4};
++        CHECK(h.run_geni(sve, ids) == Flow::next);
++        CHECK(h.sess->decode_calls == 1);
++        CHECK(h.sess->embeds.size() == 2);
++        if (h.sess->embeds.size() == 2) {
++            CHECK(h.sess->embeds[0].pos == 1 && h.sess->embeds[0].n_rows == 3);
++            CHECK(h.sess->embeds[1].pos == 4 && h.sess->embeds[1].n_rows == 2);
++        }
++    }
++
++    if (g_fail) {
++        std::printf("%d failures\n", g_fail);
++        return 1;
++    }
++    std::printf("prepare_image_test: ok\n");
++    return 0;
++}
+diff --git a/tests/program/prompt_parts_test.cpp b/tests/program/prompt_parts_test.cpp
+index fc897cc45d9664fc7ece294e1431e529bbf43547..a14bdbfdd27f141d2060ceef7329524d661374b6 100644
+--- a/tests/program/prompt_parts_test.cpp
++++ b/tests/program/prompt_parts_test.cpp
+@@ -240,6 +240,10 @@ int run_prompt_parts_test() {
+         std::vector<int32_t> ids(65, 1);
+         std::fill(ids.begin() + 30, ids.begin() + 40, 8);
+         check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
++        std::vector<int32_t> adj(65, 1);
++        std::fill(adj.begin() + 10, adj.begin() + 25, 8);
++        check(media_end_boundary(std::vector<Image>{{10}, {16}}, adj, 8, -1) == 25,
++              "adjacent images place the after-media anchor at the end of the final image");
+         check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
+         check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
+         check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
+diff --git a/tests/program/tokenizer_test.cpp b/tests/program/tokenizer_test.cpp
+index 6aaffc50d3a2441b9dd2de738f529a18bcb258d5..180f3d4357a23d9915d532f0e9c7f73c2b92f687 100644
+--- a/tests/program/tokenizer_test.cpp
++++ b/tests/program/tokenizer_test.cpp
+@@ -12,6 +12,7 @@
+ #include "basalt/program/glm_forms.hpp"
+ #include "basalt/program/json_scan.hpp"
+ #include "basalt/program/tokenizer.hpp"
++#include "pretok_cased.hpp"
+ #include "unicode_flags.hpp"
+ 
+ // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
+@@ -31,6 +32,9 @@ constexpr PreTok kJoyai = nullptr;
+ #endif
+ constexpr PreTok kQwen35 = basalt::program::tokenizer::pretok_qwen35;
+ constexpr PreTok kGlm4 = basalt::program::tokenizer::pretok_glm4;
++void tekken(const char* text, size_t size, std::vector<size_t>& ends) {
++    basalt::program::tokenizer::pretok_cased(text, size, ends, {false, true});
++}
+ }  // namespace
+ 
+ namespace {
+@@ -186,6 +190,11 @@ void synthetic() {
+     CHECK((pieces("\xFF\xFE" "abc") == std::vector<std::string>{"\xFF\xFE", "abc"}));
+     CHECK((pieces("\xFF" "abc") == std::vector<std::string>{"\xFF" "abc"}));
+ 
++    // Tekken v15 groups digits from the right and has no contraction suffix.
++    std::vector<size_t> ends;
++    tekken("it's1234567", 11, ends);
++    CHECK((ends == std::vector<size_t>{2, 4, 5, 8, 11}));
++
+     // kAsciiFlags matches cpt_flag_table() for every ASCII code point
+     {
+         const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
+@@ -548,13 +557,14 @@ int parity(const std::string& dir, const std::string& golden) {
+                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
+                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
+                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
++                       : cfg.find("\"pre\": \"mistral5\"") != std::string::npos   ? tekken
+                        : kQwen35;
+     if (pre == nullptr) {
+         std::fprintf(stderr, "the pre-tokenizer of this pack belongs to a model this build left out\n");
+         return 1;
+     }
+     t.set_pretokenize(pre);
+-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
++    t.set_ignore_merges(pre == tekken || cfg.find("\"pre\": \"qwen4\"") != std::string::npos);
+     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
+         std::fprintf(stderr, "load: %s\n", err.c_str());
+         return 1;
+diff --git a/tools/check_pdl_order.py b/tools/check_pdl_order.py
+index 761c64acfdb8b16a1026225e6029d04922f2bb1a..33e0a21164e33d3873ab48a0c00d3f42b8a6225c 100644
+--- a/tools/check_pdl_order.py
++++ b/tools/check_pdl_order.py
+@@ -167,8 +167,7 @@ def scan_function(name, lines):
+ 
+ def scan_file(path, cuobjdump):
+     """(mangled name, [(address, roots)]) for every PDL function in the file's SASS with loads before its wait."""
+-    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+-                            errors='replace')
++    proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, text=True, errors='replace')
+     results, name, lines = [], None, []
+ 
+     def flush():
+@@ -184,7 +183,8 @@ def scan_file(path, cuobjdump):
+         elif name is not None:
+             lines.append(line)
+     flush()
+-    proc.wait()
++    if proc.wait():
++        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+     return results
+ 
+ 
+@@ -227,12 +227,16 @@ def main():
+     if not files:
+         print('check_pdl_order: no objects with device code under %s' % ' '.join(a.paths), file=sys.stderr)
+         return 1
+-    with ProcessPoolExecutor(max_workers=a.jobs) as ex:
+-        per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
++    try:
++        with ProcessPoolExecutor(max_workers=a.jobs) as ex:
++            per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
++    except (OSError, subprocess.CalledProcessError) as e:
++        print(f'check_pdl_order: disassembly failed: {e}', file=sys.stderr)
++        return 1
+     funcs = {}
+     for res in per_file:
+         for name, loads in res:
+-            funcs[name] = loads
++            funcs.setdefault(name, []).extend(loads)
+     names = sorted(funcs)
+     if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
+         print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %
+diff --git a/tools/pdl_order.allow b/tools/pdl_order.allow
+index b9fa81b77fd775db75da5668126bca9d06701992..d382a30ee474fb495766e321638378672bc97cf3 100644
+--- a/tools/pdl_order.allow
++++ b/tools/pdl_order.allow
+@@ -5,6 +5,10 @@
+ # is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
+ 
+ # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
++# Mistral 5: conv_taps reads b.gdp.conv (p+16) indexed by cols (p+24), before proj and the segments.
++basalt::models::mistral5::gdp_conv_prep_segs_kernel p+16,p+24
++# Only b.gdp.norm (p+24) is immutable here. The scan output and gate at p+0 and p+8 must wait.
++basalt::models::mistral5::gdp_gate_norm_kernel p+24
+ basalt::kernels::native_small_q80_kernel p+0,p+24
+ basalt::kernels::native_small_q80_heads_kernel p+0,p+24
+ basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
+@@ -37,7 +41,7 @@ mkmid(_a3b)?::k_mid sym
+ 
+ # the expert plan, written before the chain's plain gate/up launch (native_expert_grouped)
+ basalt::kernels::native_down_stream_kernel p+0,p+8,p+16,p+56
+-basalt::kernels::(gelu|relu2|swiglu_clamp|swiglu_softcap)_q8_1_entries_kernel p+16,p+24
++basalt::kernels::(gelu|swiglu_clamp|swiglu_softcap)_q8_1_entries_kernel p+16,p+24
+ 
+ # dec_moe_combine: the dependent of dm_wait_kernel, a plain launch behind the down kernel and the side streams' joins
+ basalt::kernels::dm_combine4_kernel p+0,p+24,p+32,p+40,p+56,p+64,p+104
+diff --git a/tools/test_tools_fixes.py b/tools/test_tools_fixes.py
+index 7b3e4661e5646e271922478f80c14cad8d18288b..f9ab50d0fb61f91e9754158010de33b8ebbd9e41 100644
+--- a/tools/test_tools_fixes.py
++++ b/tools/test_tools_fixes.py
+@@ -314,10 +314,16 @@ class TestGreedyIdentity(unittest.TestCase):
+     def test_model_aware_flags(self):
+         with tempfile.TemporaryDirectory() as d:
+             for arch, expect_pinned in (("qwen4exp", True), ("deepseek41", False), ("hy_v4_flash", False),
+-                                        ("inkling2", False), ("qwen35", False)):
++                                        ("inkling2", False), ("qwen35", False), ("mistral5", False)):
+                 p = Path(d) / f"{arch}.basalt"
+                 self._make_pack(p, arch)
+                 args = gi.build_args(str(p), [])
++                slots = gi.set_args(gi.for_arch(gi.PINNED + gi.BASE_SLOTS, arch), ["--max-running", "6"])
++                self.assertEqual(slots[slots.index("--max-running") + 1], "6")
++                if expect_pinned:
++                    self.assertEqual(slots[slots.index("--short-read") + 1], "0")
++                else:
++                    self.assertNotIn("--short-read", slots, arch)
+                 if expect_pinned:
+                     self.assertIn("--adapt-swaps", args, arch)
+                     self.assertIn("--peer-adapt-swaps", args, arch)
+@@ -417,6 +423,16 @@ class TestPplGate(unittest.TestCase):
+ 
+ 
+ class TestPdlRoots(unittest.TestCase):
++    def test_mistral5_pre_wait_loads_exclude_producer_buffers(self):
++        rules = pdl.load_allow(TOOLS / "pdl_order.allow")
++        for name, expected in (
++            ("basalt::models::mistral5::gdp_conv_prep_segs_kernel", {"p+16", "p+24"}),
++            ("basalt::models::mistral5::gdp_gate_norm_kernel", {"p+24"}),
++            ("basalt::kernels::relu2_q8_1_entries_kernel", set()),
++        ):
++            with self.subTest(kernel=name):
++                self.assertEqual(set().union(*(roots for rx, roots in rules if rx.match(name))), expected)
++
+     def test_wide_multiply_only_pairs_the_addend(self):
+         for op in ("IMAD.WIDE.U32", "UIMAD.WIDE.U32"):
+             with self.subTest(op=op):

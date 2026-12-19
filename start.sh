@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+src=${BASALT_DIR:-"$here/basalt"}
+model=$(realpath -- "${MODEL:?Set MODEL to a .basalt file}")
+key=$(realpath -- "${KEY_FILE:?Set KEY_FILE to a private API key file}")
+[[ -s "$model" && -s "$key" ]] || { echo "Missing model or API key" >&2; exit 1; }
+cd "$src"
+export BASALT_MISTRAL5_AGENT_CHECKS=1 OPENBLAS_NUM_THREADS=1
+extra=()
+case "${1:-serve}" in
+  plan) extra+=(--gpu-plan) ;;
+  serve) ;;
+  *) echo "Usage: start.sh [plan|serve]" >&2; exit 2 ;;
+esac
+exec "${BASALT_PYTHON:-.venv/bin/python}" -B -m serve.server \
+  --engine-bin "$PWD/bin/basalt" --model "$model" --alias nemochonk \
+  --host 127.0.0.1 --port "${PORT:-8080}" --api-key-file "$key" \
+  --gpu 0 --kv fp8 --max-context "${CONTEXT:-262144}" --kv-pool full \
+  --vram-reserve-mib 4096 --max-running 6 --vision dynamic --spec 4 \
+  --temperature 0 --thinking-temperature 0 "${extra[@]}"

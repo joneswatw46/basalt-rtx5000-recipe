@@ -1,0 +1,100 @@
+# Basalt 0.9.0 on a single RTX PRO 5000 72 GB
+
+A source patch and launch recipe for **NemoChonk Nano 95B A7B MXFP4-MTP** on Linux. This independent build serves six slots at a 262,144-token context limit with FP8 KV, dynamic vision and four speculative steps. One request at a time also worked at larger context limits in separate runs.
+
+![Median two-turn task time, 28.99 seconds on 0.8.0 custom and 26.12 seconds on 0.9.0 custom. Three passes on each build.](figures/latency.png)
+
+## Build
+
+Use a Linux x86-64 Blackwell host with CUDA Toolkit 13.0, a compatible driver, GCC 13, CMake 3.30 or newer, Ninja, Git, Bash and uv. Keep enough system RAM for expert offload. The test host had about 111 GiB of usable system RAM. The weights occupy 59,214,119,861 bytes. Supply your own compatible Basalt model and follow its license.
+
+```bash
+git clone https://github.com/joneswatw46/basalt-rtx5000-recipe.git
+cd basalt-rtx5000-recipe
+JOBS=4 ./build.sh
+```
+
+[build.sh](build.sh) fetches [upstream v0.9.0](https://github.com/jesdga95/basalt/tree/e013a79b3a598630784c716f058a0db1185e9f2e), checks the commit, applies the [complete patch](basalt-v0.9.0.patch) and verifies the resulting Git tree before compiling the Mistral 5 target in Release mode for SM 120. Set `BASALT_DIR` to a fresh path for a separate checkout and keep the variable set when launching.
+
+| Identifier | Value |
+| --- | --- |
+| Custom source revision | `9bc5b507cfc029cb36ccd2c95882c4f6b1f4f7e1` |
+| Patched Git tree | `2149ff3ae19093ab2390250a9f9eac4abbfd1fee` |
+| Tested engine SHA-256 | `a3ec9e3a9285332e5f3b6b883c6a51de15a1ffce9a000aead755fed2afab7194` |
+| Tested model SHA-256 | `730ca09746d05c22affc0877a7946bef930c34238cb66d5352a9773f0ddea1ed` |
+
+The native binary was built at `a45867223`. The final revision adds a Python template option and its test. Compiler and environment differences can change binary hashes. The Git tree check covers the source.
+
+## Start a local server
+
+Use an absolute path to a model. Create the key once in a private directory outside this checkout.
+
+```bash
+export MODEL=/path/to/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt
+export KEY_FILE="$(mktemp)"
+openssl rand -hex 32 > "$KEY_FILE"
+./start.sh plan
+./start.sh
+```
+
+The plan command prints the engine's placement plan. The server binds to loopback, with alias `nemochonk` and port 8080 by default. Use the same key file in your client shell. Wait for `loaded` to become true.
+
+```bash
+curl -fsS http://127.0.0.1:8080/health
+python3 request.py 32 | curl -fsSN http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $(cat "$KEY_FILE")" \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+[request.py](request.py) reproduces the original Traditional Chinese inputs with the local alias. The expected visible answer is `H3Q7,X9L2,P4V8`. Start a fresh server for each cold measurement. Use 32, 64, 128 or 256 with the default launch. For 512 or 1024, stop the previous process and launch with `CONTEXT=524288 ./start.sh` or `CONTEXT=1048576 ./start.sh` respectively. The larger runs test single-request capacity. Six simultaneous million-token requests were never tested.
+
+## What changed
+
+- CUDA kernels wait for the producer before reading the per-window plan and gate/up results. The patch also extends the ordering audit.
+- The Mistral 5 implementation reserves pages at startup with `--kv-pool full`. The recipe reserves 4096 MiB of VRAM and uses six running slots.
+- Adjacent image padding is handled as a contiguous run, including the change from [upstream #3209](https://github.com/jesdga95/basalt/pull/3209).
+- The launcher enables `BASALT_MISTRAL5_AGENT_CHECKS=1`. With tools and an initial system message, the template adds reminders about explicit constraints or actual tool calls for image tasks. This can change prompt length and cache reuse. Plain text speed tests have no tools. The speed comparison measures the two builds as a whole.
+
+The launcher uses the upstream local HTTP server. The benchmark service also had an API-only route filter and a 32,768-token output ceiling. Those deployment policies are separate from the engine patch. Keep this example on loopback.
+
+## Measurements
+
+Tested on 19 December 2026 with one NVIDIA RTX PRO 5000 72 GB Blackwell GPU, Ubuntu 26.04 x86-64, driver 595.71.05, CUDA Toolkit 13.0, GCC 13.4 and Python 3.14.4. The comparison uses the same model file, GPU, API settings and six-slot configuration on both custom builds. The 0.8.0 reference was `f5ae9864c`. Only the new build uses the explicit full KV pool.
+
+### Single-request retrieval
+
+![Measured throughput and elapsed time for six cold input lengths](figures/retrieval.png)
+
+| Target Ki tokens | Runs | Input tokens | Prefill tok/s | Decode tok/s | TTFT s | Total s | Peak GPU MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 3 | 32,629 | 10,891.6 | 234.0 | 3.225 | 3.497 | 68,346 |
+| 64 | 1 | 65,396 | 10,217.6 | 226.7 | 6.635 | 6.917 | 68,346 |
+| 128 | 1 | 130,930 | 9,187.6 | 210.2 | 14.496 | 14.843 | 68,346 |
+| 256 | 1 | 262,005 | 7,403.8 | 198.7 | 35.649 | 35.970 | 68,346 |
+| 512 | 1 | 524,148 | 5,023.6 | 124.4 | 104.604 | 104.716 | 68,418 |
+| 1024 | 1 | 1,048,434 | 2,671.3 | 88.0 | 392.842 | 393.593 | 68,334 |
+
+All eight requests on the final build returned the exact three codes and stopped naturally. Each started with zero cached tokens. The target includes space for up to 128 generated tokens. Actual outputs vary in length and include reasoning. The request uses low reasoning effort, temperature 0 and top-p 1. Values are medians except peak GPU memory, which is the highest device-wide sample during the requests. The longer rows each show one observation. Treat the short decode bursts as workload-specific.
+
+Prefill and decode come from native engine timings. TTFT runs from sending the request to the first generated streaming delta, including reasoning. Total time ends at stream completion. All retrieval tests used one active request on an already loaded server. The two longest runs used separate 524,288 and 1,048,576 context configurations.
+
+### Two-turn coding task
+
+The first turn implements inclusive interval merging in Python. The second turn updates the actual first answer for half-open intervals with optional touching. The judge ran 105 and 209 cases in an isolated CPU container. Timing includes both generations, transport and both checks. Each trial followed a cold 32 Ki retrieval on a fresh server. Both turns reported zero cached tokens and the request counter advanced by one for each call.
+
+| Custom build | Trial 1 s | Trial 2 s | Trial 3 s | Median s | Passed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.8.0 | 24.45 | 40.54 | 28.99 | 28.99 | 3/3 |
+| 0.9.0 | 26.12 | 28.05 | 20.52 | 26.12 | 3/3 |
+
+The observed median fell by 9.9%. Trial one took longer on the new build. Generation lengths varied with temperature 1, top-p 0.95, top-k 20, thinking enabled and xhigh effort. No seed or per-request output cap was supplied. Three trials per build give a limited estimate.
+
+### Download the data
+
+- [Per-request CSV](data/requests.csv) contains the 23 individual retrieval and coding measurements, token counts, cache hits, timing and peak memory. Throughput columns ending in `tps` use tokens per second.
+- [Two-turn CSV](data/tasks.csv) contains every task attempt including judge time. Match rows by build and sample.
+- The final template passed 26 unit checks in the server test run. Three consecutive multi-image sequences completed eight expected tool steps each, with one correctly ordered read call required per step. These functional checks are separate from the speed measurements.
+
+## Attribution
+
+Based on [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors. The upstream MIT notice is in [LICENSE](LICENSE). Model weights are distributed separately by their respective providers.
