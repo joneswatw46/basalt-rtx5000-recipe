@@ -4,6 +4,23 @@ A source patch and launch recipe for **NemoChonk Nano 95B A7B MXFP4-MTP** on Lin
 
 ![Median two-turn task time, 28.99 seconds on 0.8.0 custom and 26.12 seconds on 0.9.0 custom. Three passes on each build.](figures/latency.png)
 
+## Benchmark script
+
+Run [benchmark.py](benchmark.py) against an idle, isolated six-slot server. Use Python 3.10+ and the same exported KEY_FILE as the server. Set BASE_URL to the server root without /v1 and MODEL_ALIAS to the served alias if you changed the defaults. The client sends the key to BASE_URL, so use only your trusted endpoint.
+
+```bash
+python3 -m unittest test_benchmark
+export BASE_URL=http://127.0.0.1:8080 MODEL_ALIAS=nemochonk
+python3 benchmark.py --out benchmark-01
+python3 benchmark.py --replay benchmark-01
+```
+
+Each live run creates a new directory and submits 28 requests in six batches (1, 2, 4, 6, 9 and mixed). Restart the server between trials to clear prefix reuse. The script does not stop the server. Use a new directory each time. Run each profile at least three times and report the median of each batch metric. Offline replay needs only the six raw .batch files and no credentials.
+
+- `summary.csv` and `summary.json` contain client throughput, TTFT, SSE event gaps in ms, batch duration in seconds, Jain fairness, sampled running and queued counts, preemptions, cache hits and errors.
+- `streams.csv` gives per-request input and output tokens, event counts, latency percentiles, largest pause and effective tokens/s. An SSE event can carry multiple tokens. TTFT starts at client send and includes queueing and prefill.
+- Keep raw requests, SSE traces and batch files local. A truncated stream or invalid overlap fails the run. Cache hits, preemptions or unexpected peak concurrency produce a nonzero exit after the summary is saved. GPU memory and isolated engine timings require separate instrumentation.
+
 ## Build
 
 Use a Linux x86-64 Blackwell host with CUDA Toolkit 13.0, a compatible driver, GCC 13, CMake 3.30 or newer, Ninja, Git, Bash and uv. Keep enough system RAM for expert offload. The test host had about 111 GiB of usable system RAM. The weights occupy 59,214,119,861 bytes. Supply your own compatible Basalt model and follow its license.

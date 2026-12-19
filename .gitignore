@@ -10,3 +10,4 @@ __pycache__/
 *.request
 *.sse
 *.batch
+/benchmark-*/
