@@ -4,6 +4,7 @@
 .env
 
 /basalt-interleave/
+/basalt-adaptive/
 __pycache__/
 *.request
 *.sse

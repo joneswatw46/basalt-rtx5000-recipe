@@ -48,6 +48,35 @@ python3 request.py 32 | curl -fsSN http://127.0.0.1:8080/v1/chat/completions \
 
 [request.py](request.py) reproduces the original Traditional Chinese inputs with the local alias. The expected visible answer is `H3Q7,X9L2,P4V8`. Start a fresh server for each cold measurement. Use 32, 64, 128 or 256 with the default launch. For 512 or 1024, stop the previous process and launch with `CONTEXT=524288 ./start.sh` or `CONTEXT=1048576 ./start.sh` respectively. The larger runs test single-request capacity. Six simultaneous million-token requests were never tested.
 
+## Adaptive prefill and Mistral 5 attention
+
+**Choose adaptive for faster short replies during a long read. Keep the default if frequent pauses hurt your workload.** In this test the short chat started in 752 ms versus 1,401 ms on interleave. The largest pause on the four existing streams fell from 457 to 421 ms, but pauses became more frequent. The mixed p99 event gap rose from 22.8 to 222.3 ms. With nine requests, p95 time to first output also rose from 1,584 to 1,744 ms.
+
+![Six-slot comparison of baseline, interleave and adaptive. Mixed throughput reached 453.5 tokens per second on adaptive.](figures/adaptive.png)
+
+The [adaptive patch](adaptive.patch) backports [upstream SDSA attention, index selection and MTP key sizing](https://github.com/jesdga95/basalt/commit/0a44663b1b26c2965e26979071dd7a7929732d48) to the custom 0.9.0 tree. During mixed reads it halves the 4,096-row grid while another admission is expected or an active stream has produced fewer than 16 tokens. It polls commands without the admission hold when all slots are occupied. Solo reads keep their original grid. The experiment measures the combined effect. The source tree after applying both patches is `8ad360639b42186a8aff7b513c8cb47aaa042f06`.
+
+```bash
+unset BASALT_DIR
+PROFILE=adaptive ./build.sh
+PROFILE=adaptive ./start.sh
+```
+
+Follow [the streaming procedure](#run-the-comparison) below with a new process and output directory for each trial. Rotate AFB, FBA, BAF. A is baseline, F is interleave, and B is adaptive. Each process ran retrieval, two-turn coding and vision checks before streaming. All benchmark prompts in the streaming batches had zero cache hits. Every profile passed all three coding trials (105 then 209 cases with the first answer retained) and 24 vision tool checks. The coding times include grading. Each median uses only three runs, so small differences may be noise.
+
+| Submitted | Peak running | Baseline tok/s | Interleave tok/s | Adaptive tok/s |
+|---|---|---|---|---|
+| 1 | 1 | 321.9 | 327.6 | 327.0 |
+| 2 | 2 | 466.8 | 460.2 | 462.2 |
+| 4 | 4 | 589.3 | 600.9 | 597.9 |
+| 6 | 6 | 700.6 | 696.8 | 706.5 |
+| 9 | 6 | 512.2 | 522.8 | 523.9 |
+| Mixed | 6 | 443.2 | 447.6 | 453.5 |
+
+Nine requests share six slots. Nearest-rank p95 is the slowest first output in each batch. The median of the three slowest starts pooled across the three batches was 1,729 / 1,540 / 1,744 ms for A / F / B. TTFT includes queueing and prompt work. Isolated queue time and per-request engine timings under concurrency were unavailable. No measured stream failed or experienced KV preemption. SSE gaps measure client events, which may carry multiple tokens.
+
+[54 batches](data/adaptive-batches.csv) · [252 individual streams](data/adaptive-streams.csv) · [18 coding turns](data/adaptive-coding.csv)
+
 ## Optional mixed-workload experiment
 
 Keep the baseline for general use. The [interleave patch](interleave.patch) lets active streams resume after up to 4,096 prompt rows instead of 16,384. Solo text reads keep their original grid. Six slots, context, weights, speculation, sampling and vision stay unchanged. The tested source revision was `94333a981`, tree `1ebd07fe9ba31e0a79045e26d716c16ad59270f9`. The tested engine SHA-256 was `8e84d752a8a10e980a8dc3e46fdd0699570844c379162065ee8ee9bf6d065ee5`.

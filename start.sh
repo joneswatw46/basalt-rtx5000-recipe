@@ -4,7 +4,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 case "${PROFILE:-baseline}" in
   baseline) default_dir="$here/basalt" ;;
   interleave) default_dir="$here/basalt-interleave" ;;
-  *) echo "PROFILE must be baseline or interleave" >&2; exit 2 ;;
+  adaptive) default_dir="$here/basalt-adaptive" ;;
+  *) echo "PROFILE must be baseline, interleave or adaptive" >&2; exit 2 ;;
 esac
 src=${BASALT_DIR:-"$default_dir"}
 model=$(realpath -- "${MODEL:?Set MODEL to a .basalt file}")
