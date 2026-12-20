@@ -1,14 +1,67 @@
-# Basalt 0.10.0 and 0.9.0 on a single RTX PRO 5000 72 GB
+# Basalt 0.10.0 Edge on a single RTX PRO 5000 72 GB
 
-A source patch and launch recipe for **NemoChonk Nano 95B A7B MXFP4-MTP** on Linux. This independent build serves six slots at a 262,144-token context limit with FP8 KV, dynamic vision and four speculative steps. One request at a time also worked at larger context limits in separate runs.
+A source patch and launch recipe for **NemoChonk Nano 95B A7B MXFP4-MTP** on Linux. This independent build serves six slots at a 262,144-token context limit with FP8 KV, dynamic vision and four speculative steps.
 
-![Median two-turn task time, 28.99 seconds on 0.8.0 custom and 26.12 seconds on 0.9.0 custom. Three passes on each build.](figures/latency.png)
+**Edge is the default recipe.** It gives a newly admitted chat a bounded turn before a parked long prompt resumes, then folds small final text fragments into the last mixed prefill slice. The main gain is a shorter wait during long reads. The p99 gap between streaming events increased.
+
+## Run Edge
+
+Use Linux x86-64, SM 120, CUDA Toolkit 13.0, a compatible driver, GCC 13, CMake 3.30+, Ninja, Git, Bash, uv and Python 3.10+. Allow room for expert offload. The test host had about 111 GiB usable RAM. Supply compatible weights under their own license.
+
+```bash
+git clone https://github.com/joneswatw46/basalt-rtx5000-recipe.git
+cd basalt-rtx5000-recipe
+unset BASALT_DIR
+export PROFILE=edge
+JOBS=4 ./build.sh
+export MODEL=/path/to/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt
+export KEY_FILE="$(mktemp)"
+openssl rand -hex 32 > "$KEY_FILE"
+./start.sh plan
+./start.sh
+```
+
+[Build](build.sh) applies the [complete Edge patch](edge-v0.10.0.patch) directly to [upstream v0.10.0](https://github.com/jesdga95/basalt/tree/a4cfc94f798402d9895a55a68fdd3fafcc6ec429) and checks the resulting tree. [Start](start.sh) selects the same profile and listens on loopback. Keep each profile in its own directory. Use `PROFILE=baseline` on both commands for the older custom 0.9.0 recipe.
+
+| Edge identity | Value |
+|---|---|
+| Source revision | `ee35635b83b83de979a73a54a67f4dc85fe2ed94` |
+| Patched Git tree | `348918bfb2cd0a626edaf4855be1a4e66fd179d8` |
+| Tested engine SHA-256 | `7e567b0c5272f8b0925995290a78f44dd513af9ab6f877b0171dbea51ae4d33f` |
+| Model SHA-256 | `730ca09746d05c22affc0877a7946bef930c34238cb66d5352a9773f0ddea1ed` |
+
+## Edge measurements
+
+![Short chat TTFT dropped from roughly 3 seconds to 0.4 seconds. Mixed p99 gaps rose from 20–22 to 45–46 ms.](figures/edge.png)
+
+| Median per series | 0.9 start | 0.9 return | Edge 1 | Edge 2 |
+|---|---:|---:|---:|---:|
+| 1 request, tok/s | 336.9 | 336.3 | 329.4 | 330.2 |
+| 2 requests, tok/s | 458.2 | 467.6 | 465.2 | 462.2 |
+| 4 requests, tok/s | 630.1 | 611.3 | 603.4 | 603.3 |
+| 6 requests, tok/s | 722.3 | 725.8 | 722.0 | 711.1 |
+| 9 requests, tok/s | 522.6 | 525.2 | 524.0 | 527.5 |
+| 9 requests, p95 TTFT (ms) | 1715 | 1517 | 1651 | 1506 |
+| Mixed, tok/s | 457.2 | 473.1 | 458.2 | 461.1 |
+| Mixed, short TTFT (ms) | 3032 | 3055 | 397 | 395 |
+| Mixed, p95 TTFT (ms) | 3950 | 3956 | 4441 | 4450 |
+| Mixed, p99 event gap (ms) | 20.2 | 21.9 | 44.8 | 46.2 |
+| Mixed, maximum gap (ms) | 1604 | 1609 | 493 | 486 |
+| Two-turn coding including grading (s) | 14.92 | 20.20 | 20.28 | 17.93 |
+
+These are archived measurements from separate windows on the same GPU. Each column covers three fresh processes at 300 W. The first two columns bracket a lower-power test excluded here. The Edge columns come from two independent comparisons. All started at 46 °C after six warm-up batches. Model, launch arguments, fixed prompts, benchmark and grading code matched. There is no consistent throughput or coding-time win. The nine-request batch reached six running slots. Its nearest-rank p95 is the slowest start. All 336 measured streams completed with zero prefix hits and zero KV preemptions. Concurrent server-side phase times were unavailable.
+
+The mixed batch inserts a long prompt and a short chat into four active decodes. Effective throughput counts completion tokens over wall time. Gaps measure nonempty SSE arrivals, which can carry multiple tokens. The six-slot context setting does not establish simultaneous full-context capacity or long-term stability.
+
+Edge passed a six-lane engineering evaluation (192/192) and 24/24 multi-image tool checks in the first series. Every series passed both coding turns three times (105 and 209 checks, second turn using the actual first response). The private tasks and grading environment are excluded. The public benchmark reproduces the streaming workload. For each fresh process, run `python3 benchmark.py --warmup-only warm-01` first, allow the card to settle at 45 ± 1 °C for three readings, then follow the [benchmark instructions](#benchmark-script). The recorded runs included retrieval, coding and vision checks between warm-up and streaming. The script does not change power or temperature settings.
+
+[72 batches](data/edge-batches.csv) · [24 coding turns](data/edge-coding.csv) · [Temperature, memory and quality](data/edge-quality.csv) · [Chart source](figures/edge.svg) · [Checksums](EDGE-SHA256SUMS)
 
 ## Wake on Basalt 0.10.0
 
-**Use `wake10` to try the new upstream base.** The default build remains unchanged. [Wake 0.10](wake-v0.10.0.patch) applies directly to [v0.10.0](https://github.com/jesdga95/basalt/tree/a4cfc94f798402d9895a55a68fdd3fafcc6ec429). It keeps full KV reservations, Wake admission scheduling and the optional agent checks. Upstream now supplies SDSA acceleration and adjacent-image handling. The patched Git tree is `1854fb97fb5962f6acece5f88cc048410af4141d`.
+Use `PROFILE=wake10` to reproduce the earlier Wake experiments. [Wake 0.10](wake-v0.10.0.patch) applies directly to [v0.10.0](https://github.com/jesdga95/basalt/tree/a4cfc94f798402d9895a55a68fdd3fafcc6ec429). It keeps full KV reservations, Wake admission scheduling and the optional agent checks. Upstream now supplies SDSA acceleration and adjacent-image handling. The patched Git tree is `1854fb97fb5962f6acece5f88cc048410af4141d`.
 
-From this checkout, install the prerequisites under Default build and set MODEL and KEY_FILE as described under Start a local server. Use a separate checkout directory for each profile. With BASALT_DIR unset, the scripts select one automatically.
+From this checkout, install the prerequisites under Run Edge and set MODEL and KEY_FILE as described under Start a local server. Use a separate checkout directory for each profile. With BASALT_DIR unset, the scripts select one automatically.
 
 ```bash
 unset BASALT_DIR
@@ -49,19 +102,22 @@ python3 benchmark.py --out benchmark-01
 python3 benchmark.py --replay benchmark-01
 ```
 
-Each live run creates a new directory and submits 28 requests in six batches (1, 2, 4, 6, 9 and mixed). Restart the server between trials to clear prefix reuse. The script does not stop the server. Use a new directory each time. Run each profile at least three times and report the median of each batch metric. Offline replay needs only the six raw .batch files and no credentials.
+Each measured live run creates a new directory and submits 28 requests in six batches (1, 2, 4, 6, 9 and mixed). Restart the server between trials to clear prefix reuse. The script does not stop the server. Use a new directory each time. Run each profile at least three times and report the median of each batch metric. Offline replay needs only the six raw .batch files and no credentials.
 
 - `summary.csv` and `summary.json` contain client throughput, TTFT, SSE event gaps in ms, batch duration in seconds, Jain fairness, sampled running and queued counts, preemptions, cache hits and errors.
 - `streams.csv` gives per-request input and output tokens, event counts, latency percentiles, largest pause and effective tokens/s. An SSE event can carry multiple tokens. TTFT starts at client send and includes queueing and prefill.
 - Keep raw requests, SSE traces and batch files local. A truncated stream or invalid overlap fails the run. Cache hits, preemptions or unexpected peak concurrency produce a nonzero exit after the summary is saved. GPU memory and isolated engine timings require separate instrumentation.
 
-## Default build (0.9.0)
+## Historical build (0.9.0)
+
+![Median two-turn task time, 28.99 seconds on 0.8.0 custom and 26.12 seconds on 0.9.0 custom. Three passes on each build.](figures/latency.png)
 
 Use a Linux x86-64 Blackwell host with CUDA Toolkit 13.0, a compatible driver, GCC 13, CMake 3.30 or newer, Ninja, Git, Bash and uv. Keep enough system RAM for expert offload. The test host had about 111 GiB of usable system RAM. The weights occupy 59,214,119,861 bytes. Supply your own compatible Basalt model and follow its license.
 
 ```bash
 git clone https://github.com/joneswatw46/basalt-rtx5000-recipe.git
 cd basalt-rtx5000-recipe
+export PROFILE=baseline
 JOBS=4 ./build.sh
 ```
 
@@ -101,7 +157,7 @@ python3 request.py 32 | curl -fsSN http://127.0.0.1:8080/v1/chat/completions \
 
 ## Wake for mixed workloads
 
-**Try Wake when short chats arrive while long prompts are being read.** It cut the short chat’s time to first output from 1,402 to 794 ms versus 4K interleave. Across the four streams already generating, the largest gap fell from 456 to 440 ms. Mixed throughput rose 2.5%. The default baseline still had the lowest mixed p99 event gap.
+**Try Wake when short chats arrive while long prompts are being read.** It cut the short chat’s time to first output from 1,402 to 794 ms versus 4K interleave. Across the four streams already generating, the largest gap fell from 456 to 440 ms. Mixed throughput rose 2.5%. The 0.9.0 baseline still had the lowest mixed p99 event gap.
 
 ![Wake comparison. Short TTFT fell to 794 ms and mixed p99 was 26.5 ms.](figures/wake.png)
 
@@ -130,7 +186,7 @@ At nine requests, the median of the three slowest starts pooled across three tri
 
 ## Adaptive prefill and Mistral 5 attention
 
-**Choose adaptive for faster short replies during a long read. Keep the default if frequent pauses hurt your workload.** In this test the short chat started in 752 ms versus 1,401 ms on interleave. The largest pause on the four existing streams fell from 457 to 421 ms, but pauses became more frequent. The mixed p99 event gap rose from 22.8 to 222.3 ms. With nine requests, p95 time to first output also rose from 1,584 to 1,744 ms.
+**Choose adaptive for faster short replies during a long read. Keep the 0.9.0 baseline if frequent pauses hurt your workload.** In this test the short chat started in 752 ms versus 1,401 ms on interleave. The largest pause on the four existing streams fell from 457 to 421 ms, but pauses became more frequent. The mixed p99 event gap rose from 22.8 to 222.3 ms. With nine requests, p95 time to first output also rose from 1,584 to 1,744 ms.
 
 ![Six-slot comparison of baseline, interleave and adaptive. Mixed throughput reached 453.5 tokens per second on adaptive.](figures/adaptive.png)
 
@@ -159,7 +215,7 @@ Nine requests share six slots. Nearest-rank p95 is the slowest first output in e
 
 ## Optional mixed-workload experiment
 
-Keep the baseline for general use. The [interleave patch](interleave.patch) lets active streams resume after up to 4,096 prompt rows instead of 16,384. Solo text reads keep their original grid. Six slots, context, weights, speculation, sampling and vision stay unchanged. The tested source revision was `94333a981`, tree `1ebd07fe9ba31e0a79045e26d716c16ad59270f9`. The tested engine SHA-256 was `8e84d752a8a10e980a8dc3e46fdd0699570844c379162065ee8ee9bf6d065ee5`.
+The [interleave patch](interleave.patch) lets active streams resume after up to 4,096 prompt rows instead of 16,384. Solo text reads keep their original grid. Six slots, context, weights, speculation, sampling and vision stay unchanged. The tested source revision was `94333a981`, tree `1ebd07fe9ba31e0a79045e26d716c16ad59270f9`. The tested engine SHA-256 was `8e84d752a8a10e980a8dc3e46fdd0699570844c379162065ee8ee9bf6d065ee5`.
 
 ![Mixed workload. Short request TTFT fell from 3105 to 1404 ms. The worst gap on existing streams fell from 1635 to 457 ms.](figures/mixed.png)
 
@@ -179,7 +235,7 @@ Six-request throughput was effectively flat. With nine simultaneous requests, at
 
 ### Run the comparison
 
-Use the same model and key as above. Stop the other server before starting each trial. With `BASALT_DIR` unset, the optional build uses its own directory. For the baseline omit `PROFILE=interleave` on both commands.
+Use the same model and key as above. Stop the other server before starting each trial. With `BASALT_DIR` unset, the optional build uses its own directory. For the baseline use `PROFILE=baseline` on both commands.
 
 ```bash
 unset BASALT_DIR

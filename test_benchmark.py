@@ -2,7 +2,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from benchmark import CASES, replay
+from benchmark import CASES, replay, warmup
+from unittest.mock import Mock, patch
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -21,6 +22,17 @@ class BenchmarkTests(unittest.TestCase):
                                  prompt_tokens_details=dict(cached_tokens=0))))
             sample = dict(running=min(count, 6), queued=max(count-6, 0), preemptions=0)
             (self.root / (name + ".batch")).write_text(json.dumps(dict(rows=rows, samples=[[0, sample]])))
+
+    def test_edge_warmup(self):
+        stream = Mock()
+        rows = json.loads((self.root / "n6.batch").read_text())
+        with patch.object(Path, "read_text", return_value=json.dumps(rows)):
+            warmup(stream)
+        self.assertEqual([c.args for c in stream.run.call_args_list], [(f"warm{i}", 6) for i in range(6)])
+        rows["rows"][0]["usage"]["prompt_tokens_details"]["cached_tokens"] = 1
+        with patch.object(Path, "read_text", return_value=json.dumps(rows)):
+            with self.assertRaises(ValueError):
+                warmup(stream)
 
     def test_tokens_are_not_events(self):
         lanes = []

@@ -1,0 +1,511 @@
+diff --git a/include/basalt/model/adapter.hpp b/include/basalt/model/adapter.hpp
+index d5b74a121..61ef4f80b 100644
+--- a/include/basalt/model/adapter.hpp
++++ b/include/basalt/model/adapter.hpp
+@@ -199,6 +199,8 @@ public:
+     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
+     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
+     virtual int prefill_window_rows() const { return 0; }
++    /// Optional finer grid when an admission follows or a stream is still starting.
++    virtual int prefill_startup_rows() const { return 0; }
+     /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
+     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
+     /// stream their RAM expert tier twice as often.
+diff --git a/serve/engine/process_control.py b/serve/engine/process_control.py
+index 026dcc351..9e1219c51 100644
+--- a/serve/engine/process_control.py
++++ b/serve/engine/process_control.py
+@@ -218,7 +218,7 @@ class ProgressPump:
+     def _batch(self) -> float:
+         return self.batch_progress() if callable(self.batch_progress) else float(self.batch_progress)
+ 
+-    def next(self):
++    def next(self, wait_cap: float = 0.5):
+         while True:
+             now = self.clock.now()
+             if self.expiring and not self.clock.expired(now, self._batch()):
+@@ -232,7 +232,7 @@ class ProgressPump:
+                 except queue.Empty:
+                     raise DeadlinePassed from None
+             try:
+-                return self.lines.get(timeout=self.clock.wait(now, self._batch()))
++                return self.lines.get(timeout=self.clock.wait(now, self._batch(), wait_cap))
+             except queue.Empty:
+                 if self.clock.expired(now, self._batch()):
+                     self.expiring, self.drained = True, 0
+@@ -511,12 +511,13 @@ class EngineControl:
+     def _control(self, cancel, on_token, stop_when=None, idle=None, stop_soon=None, prompt_len=0):
+         """Read the control lines of a GEN/BGEN, yielding None as heartbeat and False per token (on_token gets the id).
+         Ends at DONE (solo) or BADM; `stop_when()` true sends STOP once, and so does `stop_soon` once set (checked
+-        as well whenever the consumer comes back). `idle()` runs whenever no line came for 0.5 s: a prompt read
+-        beside the slots' windows sends no progress line."""
++        as well whenever the consumer comes back). Check for a shorter waiter every 100 ms during silent
++        long admissions. This only caps one queue wait and never renews the progress deadline."""
+         stopped = False
+         proc, lines = getattr(self, "proc", None), self.lines
+         clock = ProgressDeadline(self.silence_s, prompt_len)
+         pump = ProgressPump(lines, clock, lambda: getattr(self, "batch_progress", 0.0))
++        wait_cap = 0.1 if idle is not None and prompt_len >= 4096 else 0.5
+         beat = time.monotonic()
+         lp = None                                        # the P line of the next T line (logprobs)
+         detach_cancel = _attach_wake(cancel, lines)
+@@ -530,7 +531,7 @@ class EngineControl:
+                     self._send("STOP")
+                     stopped = True
+                 try:
+-                    line = pump.next()
++                    line = pump.next(wait_cap)
+                 except DeadlinePassed:
+                     self._ctl_erred = True
+                     raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
+diff --git a/serve/models/mistral5.py b/serve/models/mistral5.py
+index 7483a757d..88e0939f9 100644
+--- a/serve/models/mistral5.py
++++ b/serve/models/mistral5.py
+@@ -17,6 +17,7 @@ tokenizer orders them.
+ from __future__ import annotations
+ 
+ import json
++import os
+ 
+ from serve import frontend
+ from serve.frontend import Event, ToolCall
+@@ -117,6 +118,16 @@ class Mistral5Template:
+                 ctl(SYSTEM)
+                 for p in _text(m.get("content")):
+                     data(p or "")
++                if first == 0 and tools and os.environ.get("BASALT_MISTRAL5_AGENT_CHECKS") == "1":
++                    if users and None in _text(messages[users[0]].get("content")):
++                        data("\n\nBefore acting, check all explicit constraints, including allowed values "
++                             "and invalid inputs. On each turn, follow the requested response format. "
++                             "When a tool call is required, issue the actual tool call, even on a repeat "
++                             "turn. Do not substitute its arguments as plain text.")
++                    else:
++                        data("\n\nCheck the requirements before answering. For enumerated inputs, compare "
++                             "each allowed value explicitly using strict equality. Verify exact literals "
++                             "and test both allowed and disallowed values.")
+                 ctl(SYSTEM_END)
+             elif role == "user":
+                 if not head_done:
+diff --git a/serve/tests/test_mistral5_agent_checks.py b/serve/tests/test_mistral5_agent_checks.py
+new file mode 100644
+index 000000000..721b60cb3
+--- /dev/null
++++ b/serve/tests/test_mistral5_agent_checks.py
+@@ -0,0 +1,29 @@
++"""Opt-in tool instructions must not change plain chats or move image markers."""
++import os
++import unittest
++from unittest.mock import patch
++
++from serve.models.mistral5 import Mistral5Template
++
++
++class AgentChecks(unittest.TestCase):
++    @patch.dict(os.environ, BASALT_MISTRAL5_AGENT_CHECKS="0")
++    def test_scope_and_history(self):
++        render = Mistral5Template().render
++        tools = [{"name": "lookup", "parameters": {"type": "object"}}]
++        system = {"role": "system", "content": "Original"}
++        user = {"role": "user", "content": "Task"}
++        pictures = {"role": "user", "content": [{"type": "image"}] * 3}
++        plain = render([system, user])
++        bare = render([user], tools)
++        original = render([system, user], tools)
++        os.environ["BASALT_MISTRAL5_AGENT_CHECKS"] = "1"
++        self.assertEqual(render([system, user]), plain)
++        self.assertEqual(render([user], tools), bare)
++        self.assertNotEqual(render([system, user], tools), original)
++        output = render([system, pictures], tools)
++        self.assertIn("Original", output)
++        self.assertIn("actual tool call", output)
++        self.assertIn("[IMG][IMG][IMG]", output)
++        history = render([system, user, {"role": "assistant", "content": "ok"}, pictures], tools)
++        self.assertTrue(history.startswith(render([system, user], tools)))
+diff --git a/serve/tests/test_mistral5_vision.py b/serve/tests/test_mistral5_vision.py
+index 8a79666ee..b065f1765 100644
+--- a/serve/tests/test_mistral5_vision.py
++++ b/serve/tests/test_mistral5_vision.py
+@@ -95,6 +95,22 @@ class Pictures(unittest.TestCase):
+         self.assertEqual(self.pads(), 15)
+         self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
+ 
++    def test_adjacent_pictures_in_one_message_expand_contiguously(self):
++        self.chat([self.picture({"type": "text", "text": "Attached:"},
++                                {"type": "image_url", "image_url": {"url": URL}},
++                                {"type": "image_url", "image_url": {"url": URL + "AA"}})])
++        pad = self.tok.encode(IMAGE, parse_special=True)[0]
++        self.assertEqual(self.pads(), 15)
++        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
++        first = self.engine.last_prompt.index(pad)
++        self.assertEqual(self.engine.last_prompt[first:first + 15], [pad] * 15)
++
++    def test_consecutive_image_only_user_messages(self):
++        self.chat([self.picture({"type": "image_url", "image_url": {"url": URL}}),
++                   self.picture({"type": "image_url", "image_url": {"url": URL + "AA"}})])
++        self.assertEqual(self.pads(), 15)
++        self.assertEqual(self.encoder.seen, [[URL, URL + "AA"]])
++
+     def test_a_picture_in_a_later_turn(self):
+         self.chat([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
+                    self.picture({"type": "image_url", "image_url": {"url": URL}}, {"type": "text", "text": "this?"})])
+diff --git a/serve/tests/test_progress_watchdog.py b/serve/tests/test_progress_watchdog.py
+index 04f9c99f4..6e78d4bf8 100644
+--- a/serve/tests/test_progress_watchdog.py
++++ b/serve/tests/test_progress_watchdog.py
+@@ -328,6 +328,19 @@ class ControlReaderTest(unittest.TestCase):
+         eng._batch_timeout = lambda proc, what: (_ for _ in ()).throw(EngineSilent(what))
+         return eng
+ 
++    def test_long_admission_wait_cap(self):
++        for length, callback, cap in [(4095, True, 0.5), (4096, True, 0.1), (4096, False, 0.5)]:
++            lines = mock.Mock()
++            lines.get.side_effect = [queue.Empty, "BADM 1 1"]
++            eng = self._engine(lines)
++            eng._ctl_mode = "batch"
++            idle = mock.Mock() if callback else None
++            list(eng._control(threading.Event(), lambda t: None, idle=idle, prompt_len=length))
++            self.assertEqual(lines.get.call_args_list, [mock.call(timeout=cap)] * 2)
++            if callback:
++                idle.assert_called_once_with()
++            self.assertEqual(eng._ctl_result, ("badm", True, False))
++
+     def test_a_continuous_backlog_of_unchanged_lines_still_expires(self):
+         clock = FakeClock()
+         lines = FakeQueue(endless="INFO waiting", tick=0.2, clock=clock)
+diff --git a/src/models/mistral5/kv_budget.hpp b/src/models/mistral5/kv_budget.hpp
+new file mode 100644
+index 000000000..4e390bd50
+--- /dev/null
++++ b/src/models/mistral5/kv_budget.hpp
+@@ -0,0 +1,31 @@
++// Mistral 5 maps one interleaved cell range and one fixed state range per slot.
++#pragma once
++
++#include "basalt/core/kv_floor.hpp"
++
++namespace basalt::models::mistral5 {
++
++constexpr uint64_t kSlotGraphs = 64ull << 20;
++
++struct KvBudget {
++    uint64_t cells;
++    uint64_t pool;
++    uint64_t placement;
++    uint64_t hold;
++};
++
++inline bool kv_budget(int64_t floor, uint64_t slots, uint64_t context_bytes, uint64_t slot, uint64_t gran, KvBudget& b) {
++    if (!floor) {
++        // Elastic: one context, a rounding allowance per slot and just the first slot's state beside the experts.
++        const uint64_t cells = context_bytes + slots * (4ull << 20);
++        b = {cells, cells + slots * slot, cells + slot, 0};
++        return true;
++    }
++    if (floor != core::kKvFloorFull || !gran) return false;
++    const uint64_t cells = slots * core::kv_pages(context_bytes, gran);
++    const uint64_t pages = cells + slots * core::kv_pages(slot - kSlotGraphs, gran);
++    b = {cells, pages, pages + slots * kSlotGraphs, pages};
++    return true;
++}
++
++}  // namespace basalt::models::mistral5
+diff --git a/src/models/mistral5/kv_budget_test.cpp b/src/models/mistral5/kv_budget_test.cpp
+new file mode 100644
+index 000000000..4a41fa991
+--- /dev/null
++++ b/src/models/mistral5/kv_budget_test.cpp
+@@ -0,0 +1,27 @@
++// Test the placement and the physical pages independently of a GPU.
++#include "kv_budget.hpp"
++#include "basalt/core/kv_pool.hpp"
++
++#include <cstdio>
++
++int main() {
++    using namespace basalt::models::mistral5;
++    constexpr uint64_t mib = 1ull << 20, gran = 2 * mib;
++    constexpr uint64_t context = 262144ull * 6608, slot = 137 * mib + kSlotGraphs;
++    constexpr auto full = basalt::core::kKvFloorFull;
++    KvBudget b{};
++    if (!kv_budget(0, 6, context, slot, 0, b) || b.hold || b.cells != context + 24 * mib ||
++        b.pool != b.cells + 6 * slot || b.placement != b.cells + slot) return 1;
++    if (kv_budget(123, 6, context, slot, gran, b) || kv_budget(full, 6, context, slot, 0, b)) return 2;
++    // The fixed state rounds up to 138 MiB. Graph memory stays outside the reservoir.
++    if (!kv_budget(full, 6, context, slot, gran, b) || b.cells != 6 * context ||
++        b.hold != 6 * (context + 138 * mib) || b.pool != b.hold || b.placement != b.hold + 6 * kSlotGraphs) return 3;
++    basalt::core::KvPool pool;
++    pool.set_budget(b.pool);
++    for (int i = 0; i < 6; ++i)
++        if (!pool.take(context + 138 * mib)) return 4;
++    if (pool.free() || pool.take(1)) return 5;
++    if (!kv_budget(full, 1, context + 1, slot, gran, b) || b.cells != context + gran ||
++        b.hold != context + gran + 138 * mib) return 6;
++    std::puts("mistral5_kv_budget_test: passed");
++}
+diff --git a/src/models/mistral5/mistral5.cmake b/src/models/mistral5/mistral5.cmake
+index df96d923e..03abc475a 100644
+--- a/src/models/mistral5/mistral5.cmake
++++ b/src/models/mistral5/mistral5.cmake
+@@ -17,6 +17,10 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session
+   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+ 
+ if(BUILD_TESTING)
++  add_executable(mistral5_kv_budget_test src/models/mistral5/kv_budget_test.cpp)
++  target_include_directories(mistral5_kv_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++  target_link_libraries(mistral5_kv_budget_test PRIVATE warnings)
++  basalt_cpu_test(NAME mistral5_kv_budget_test COMMAND mistral5_kv_budget_test)
+   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
+   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+diff --git a/src/models/mistral5/model.cpp b/src/models/mistral5/model.cpp
+index 1407784d7..5b366b86b 100644
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -1,6 +1,8 @@
+ // src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the main card, the embedding to mapped host
+ // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
+ // many as the rest of it holds and the others in RAM.
++#include "models/mistral5/kv_budget.hpp"
++#include "basalt/core/vmm.hpp"
+ #include "models/mistral5/model.hpp"
+ 
+ #include "models/mistral5/experts.hpp"
+@@ -396,20 +398,20 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+     program::log_vram_reserve("basalt mistral5", reserve);
+     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
+-    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
+     slots_ = std::max(1, req.sessions);
+     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
+-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
+-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
+-    // then every slot's state is left free at the start.
+-    const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+-    kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
+-    const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
+-                          batch_bytes(g, batch_rows_, want) + kModuleRoom;
++    const bool full = req.kv_floor == core::kKvFloorFull;
++    const uint64_t gran = full && core::vmm::supported() ? core::vmm::granularity() : 0;
++    KvBudget budget{};
++    if (!kv_budget(req.kv_floor, slots_, cell_bytes(g, kv_, mtp_) * (uint64_t) want, slot_bytes(g, mtp_), gran, budget))
++        return fail(full ? "--kv-pool full needs virtual memory management" : "--kv-pool: use on or full for Mistral 5");
++    kv_pool_.pool.set_budget(budget.pool);
++    const uint64_t placement = full ? budget.placement :
++        budget.cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen);
++    const uint64_t need = placement + batch_bytes(g, batch_rows_, want) + kModuleRoom;
+     reserve_mib_ = reserve.mib;
+     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
+-                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
++                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) budget.cells / 1048576.0,
+                       (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+     if (need + (uint64_t) reserve.mib * kMiB > free_b)
+         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
+@@ -417,6 +419,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
+                                                             " MiB available; lower --max-context or use --kv int8")};
+     ctx_ = want;
+     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
++    if (full) {
++        if (!kv_pool_.hold_floor(budget.hold, err)) return fail("--kv-pool full: " + err);
++        basalt::log::info("basalt mistral5", "--kv-pool full: %d x %lld positions, %.0f MiB held from start",
++                          slots_, (long long) want, (double) budget.hold / kMiB);
++    }
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
+diff --git a/src/models/mistral5/session.cpp b/src/models/mistral5/session.cpp
+index eca0de00b..3f31379a2 100644
+--- a/src/models/mistral5/session.cpp
++++ b/src/models/mistral5/session.cpp
+@@ -10,6 +10,7 @@
+ #include "basalt/kernels/iq_kernels.hpp"
+ #include "basalt/kernels/logprobs.hpp"
+ #include "models/mistral5/experts.hpp"
++#include "models/mistral5/kv_budget.hpp"
+ #include "models/mistral5/prompt.hpp"
+ 
+ #include <algorithm>
+@@ -177,7 +178,7 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
+ }
+ 
+ uint64_t slot_bytes(const Geometry& g, bool mtp) {
+-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
++    return fixed_bytes(g, mtp) + kSlotGraphs;
+ }
+ 
+ // The batched drafter's rows (BatchScratch::dr), `rows` at most.
+diff --git a/src/models/mistral5/session_internal.hpp b/src/models/mistral5/session_internal.hpp
+index 872a30712..f421c8da9 100644
+--- a/src/models/mistral5/session_internal.hpp
++++ b/src/models/mistral5/session_internal.hpp
+@@ -30,8 +30,9 @@
+ namespace basalt::models::mistral5 {
+ 
+ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+-/// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
+-/// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
++/// Keep the full prompt buffer for isolated reads. During decode, return to the
++/// serving loop every 4096 rows so other slots can advance between slices.
++constexpr int kInterleaveRows = 4096;
+ constexpr int kGridRows = 16384;
+ 
+ /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
+@@ -168,7 +169,9 @@ public:
+     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
+     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
+-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
++    int prefill_window_rows() const override { return m_.slots() > 1 ? kInterleaveRows : 0; }
++    int prefill_startup_rows() const override { return m_.slots() > 1 ? kInterleaveRows / 2 : 0; }
++    int prefill_alone_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
+                                model::ImageGrid& grid) override;
+diff --git a/src/program/serve/commands.cpp b/src/program/serve/commands.cpp
+index bcf011e47..9e784a728 100644
+--- a/src/program/serve/commands.cpp
++++ b/src/program/serve/commands.cpp
+@@ -165,7 +165,10 @@ Flow Runtime::dispatch() {
+     if (batch_on()) {
+         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
+         int hold_r = 0;
+-        if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
++        // With all slots occupied a waiter needs a decode round to free one.
++        // Still poll queued commands below so stops and control messages get through.
++        if (admit_hold && std::any_of(bs.begin(), bs.end(), [](const BSlot& b) { return !b.active; }))
++            hold_r = next_line_within(line, kAdmitHoldMs);
+         if (hold_r < 0) {
+             if (!drain_split_pipeline()) return Flow::error;
+             basalt::log::info("basalt serve", "input pipe closed");
+diff --git a/src/program/serve/prompt_window.hpp b/src/program/serve/prompt_window.hpp
+index 3482222d2..ccb19e95f 100644
+--- a/src/program/serve/prompt_window.hpp
++++ b/src/program/serve/prompt_window.hpp
+@@ -40,6 +40,17 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
+     return true;
+ }
+ 
++// Avoid a separate tiny prefill after the final complete Wake slice.
++// Respect the current text span, including turn checkpoints and image edges.
++inline int64_t wake_tail_end(int64_t at, int64_t end, int64_t limit, int grid, int startup, int64_t cap) {
++    if (grid != 4096 || startup != 2048 || at < grid || end - at != grid) return end;
++    return limit > end && limit - end <= cap ? limit : end;
++}
++
++inline bool wake_resume_turn(bool first, bool parked, bool running, int startup, int64_t remaining) {
++    return first && parked && running && startup > 0 && remaining >= startup;
++}
++
+ /// True when a fresh between-chunks admission read should let newly admitted slots take a bounded first turn before chunk 1.
+ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaining, int window_rows,
+                                              int64_t between_min_rows, int beside_rows) {
+@@ -101,6 +112,21 @@ struct PromptGridSlice {
+     int next_n = 0;
+ };
+ 
++/// Subdivide only mixed reads. Rejoin the original grid at its next boundary.
++template <class Slots>
++int mixed_grid(int normal, int startup, bool more, const Slots& slots) {
++    if (startup <= 0 || startup >= normal || normal % startup != 0) return normal;
++    // Every extra slice interrupts every active stream. Bound this cost at high fan-out.
++    int active = 0;
++    bool starting = more;
++    for (const auto& s : slots) {
++        if (!s.active) continue;
++        if (++active >= 3) return normal;
++        starting = starting || s.produced < 16;
++    }
++    return active && starting ? startup : normal;
++}
++
+ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, bool slot_idle, int prompt_cache) {
+     return (batch_on || (admit_slot >= 0 && n_slots > 1 && prompt_cache > 0)) && slot_idle;
+ }
+diff --git a/src/program/serve/session_request_read.cpp b/src/program/serve/session_request_read.cpp
+index 6f01bba6b..c6deb4df6 100644
+--- a/src/program/serve/session_request_read.cpp
++++ b/src/program/serve/session_request_read.cpp
+@@ -122,10 +122,14 @@ Flow SessionRequest::read_to(int64_t to) {
+         at == read_from && !resumed_partial &&
+         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+                                          rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
+-    if (first_turn_resumed || first_turn_fresh) {
++    // Wake parks text at a grid boundary, without the model callback used
++    // for mid-chunk yields. Let the short admission emit before we resume.
++    const bool wake_resume = wake_resume_turn(at == read_from, resumed_partial, rt_.batch_running(),
++                                              rt_.session().prefill_startup_rows(), n - 1 - at);
++    if (first_turn_resumed || first_turn_fresh || wake_resume) {
+         mark_first_phase(FirstTokenTiming::Other);
+         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
+-                                  [&] { return first_turn_fresh ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
++                                  [&] { return (first_turn_fresh || wake_resume) ? rt_.read_window_ready() : rt_.prompt_window_ready(); },
+                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+         if (!rt_.drain_split_pipeline()) return Flow::error;
+         mark_first_phase(FirstTokenTiming::Slots);
+@@ -274,11 +278,16 @@ Flow SessionRequest::read_to(int64_t to) {
+                                                     runtime_.o.prompt_cache);
+             const bool batch_running = rt_.batch_running();
+             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
++            const int rows = gridded && batch_running ?
++                mixed_grid(rt_.session().prefill_window_rows(), rt_.session().prefill_startup_rows(),
++                           runtime_.admit_hold, rt_.bs) : 0;
+             const PromptGridSlice gs = plan_prompt_grid(
+-                at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
++                at, text_end, gridded, batch_running, rows, alone_rows,
+                 rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+             const int grid = gs.grid;
+-            const int64_t end = gs.end;
++            const int64_t end = gs.between
++                ? wake_tail_end(at, gs.end, text_end, grid, rt_.session().prefill_startup_rows(), kWindowReadMax)
++                : gs.end;
+             pr.tokens = ids32.data() + at;
+             pr.n_tokens = (int) (end - at);
+             pr.pos = at;
+diff --git a/tests/program/batch_plan_test.cpp b/tests/program/batch_plan_test.cpp
+index 3573cc71a..8341cb5f0 100644
+--- a/tests/program/batch_plan_test.cpp
++++ b/tests/program/batch_plan_test.cpp
+@@ -215,6 +215,19 @@ void prompt_yield() {
+                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
+           "pending control commands retain their place before extra first windows");
+ 
++    using basalt::program::serve::wake_tail_end;
++    check(wake_tail_end(4096, 8192, 8320, 4096, 2048, 128) == 8320, "merge small tail");
++    check(wake_tail_end(4096, 8192, 8321, 4096, 2048, 128) == 8192, "bounded tail");
++    check(wake_tail_end(0, 4096, 4140, 4096, 2048, 128) == 4096, "first yield unchanged");
++    check(wake_tail_end(4096, 8192, 8210, 4096, 0, 128) == 8192, "no other model");
++    check(wake_tail_end(4096, 6130, 6130, 2048, 2048, 128) == 6130, "text boundary");
++    using basalt::program::serve::wake_resume_turn;
++    check(wake_resume_turn(true, true, true, 2048, 2048), "parked Wake turn");
++    check(!wake_resume_turn(true, true, true, 2048, 2047), "short tail");
++    check(!wake_resume_turn(true, true, true, 0, 8192), "disabled");
++    check(!wake_resume_turn(false, true, true, 2048, 8192), "not every chunk");
++    check(!wake_resume_turn(true, false, true, 2048, 8192), "not fresh");
++    check(!wake_resume_turn(true, true, false, 2048, 8192), "not solo");
+     using basalt::program::serve::prompt_first_windows_before_read;
+     constexpr int kNoBeside = (std::numeric_limits<int>::max)();
+     check(prompt_first_windows_before_read(true, 16384, 8192, 16384, kNoBeside),
+@@ -271,6 +284,22 @@ bool sound(const std::vector<int>& rows, const Groups& g, int cap) {
+ }  // namespace
+ 
+ int run_batch_plan_test() {
++    using basalt::program::serve::mixed_grid;
++    struct Stream { bool active; int produced; };
++    std::vector<Stream> lanes{{false, 0}, {true, 16}};
++    check(mixed_grid(4096, 2048, false, lanes) == 4096, "steady decode ignores inactive slots");
++    check(mixed_grid(4096, 2048, true, lanes) == 2048, "pending admission");
++    lanes[1].produced = 15;
++    check(mixed_grid(4096, 2048, false, lanes) == 2048, "startup");
++    lanes.push_back({true, 80});
++    check(mixed_grid(4096, 2048, false, lanes) == 2048, "two streams during startup");
++    lanes[0].active = true;
++    check(mixed_grid(4096, 2048, true, lanes) == 4096, "three streams retain standard grid");
++    check(mixed_grid(4096, 2048, true, std::vector<Stream>{}) == 4096, "no active stream");
++    check(mixed_grid(4096, 0, true, lanes) == 4096 && mixed_grid(4096, 3000, true, lanes) == 4096,
++          "disabled or incompatible subgrid");
++    check(basalt::program::serve::plan_prompt_grid(2048, 9000, true, true, 4096, 0, 8192).end == 4096,
++          "rejoin original grid");
+     prompt_windows();
+     prompt_yield();
+     using basalt::program::serve::batch_groups;

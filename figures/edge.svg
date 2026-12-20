@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="810" viewBox="0 0 1280 810"><rect width="1280" height="810" fill="#f5f7f8"/><g font-family="Arial,sans-serif" fill="#152c3c">
+<text x="46" y="58" font-size="38" font-weight="700">Basalt Edge   /   Six-slot streaming</text>
+<text x="46" y="98" font-size="23" font-weight="400">RTX PRO 5000   ·   300 W   ·   3 trials per series   ·   Separate test windows</text>
+<rect x="50" y="132" width="19" height="19" rx="3" fill="#738596"/>
+<text x="80" y="149" font-size="22" font-weight="400">0.9.0 start</text>
+<rect x="350" y="132" width="19" height="19" rx="3" fill="#a0adbd"/>
+<text x="380" y="149" font-size="22" font-weight="400">0.9.0 return</text>
+<rect x="650" y="132" width="19" height="19" rx="3" fill="#006f66"/>
+<text x="680" y="149" font-size="22" font-weight="400">Edge series 1</text>
+<rect x="950" y="132" width="19" height="19" rx="3" fill="#23a695"/>
+<text x="980" y="149" font-size="22" font-weight="400">Edge series 2</text>
+<rect x="40" y="185" width="388" height="254" rx="14" fill="white"/>
+<text x="58" y="225" font-size="22" font-weight="700">Short chat TTFT · ms</text>
+<rect x="58" y="251" width="242.110" height="23" rx="3" fill="#738596"/>
+<text x="318" y="270" font-size="19" font-weight="400">3,031.59</text>
+<rect x="58" y="294" width="244.000" height="23" rx="3" fill="#a0adbd"/>
+<text x="318" y="313" font-size="19" font-weight="400">3,055.26</text>
+<rect x="58" y="337" width="31.675" height="23" rx="3" fill="#006f66"/>
+<text x="318" y="356" font-size="19" font-weight="400">396.62</text>
+<rect x="58" y="380" width="31.507" height="23" rx="3" fill="#23a695"/>
+<text x="318" y="399" font-size="19" font-weight="400">394.52</text>
+<rect x="450" y="185" width="388" height="254" rx="14" fill="white"/>
+<text x="468" y="225" font-size="22" font-weight="700">Maximum gap · ms</text>
+<rect x="468" y="251" width="243.213" height="23" rx="3" fill="#738596"/>
+<text x="728" y="270" font-size="19" font-weight="400">1,603.74</text>
+<rect x="468" y="294" width="244.000" height="23" rx="3" fill="#a0adbd"/>
+<text x="728" y="313" font-size="19" font-weight="400">1,608.93</text>
+<rect x="468" y="337" width="74.801" height="23" rx="3" fill="#006f66"/>
+<text x="728" y="356" font-size="19" font-weight="400">493.23</text>
+<rect x="468" y="380" width="73.704" height="23" rx="3" fill="#23a695"/>
+<text x="728" y="399" font-size="19" font-weight="400">486.00</text>
+<rect x="860" y="185" width="388" height="254" rx="14" fill="white"/>
+<text x="878" y="225" font-size="22" font-weight="700">Event gap p99 · ms</text>
+<rect x="878" y="251" width="106.613" height="23" rx="3" fill="#738596"/>
+<text x="1138" y="270" font-size="19" font-weight="400">20.20</text>
+<rect x="878" y="294" width="115.699" height="23" rx="3" fill="#a0adbd"/>
+<text x="1138" y="313" font-size="19" font-weight="400">21.92</text>
+<rect x="878" y="337" width="236.686" height="23" rx="3" fill="#006f66"/>
+<text x="1138" y="356" font-size="19" font-weight="400">44.85</text>
+<rect x="878" y="380" width="244.000" height="23" rx="3" fill="#23a695"/>
+<text x="1138" y="399" font-size="19" font-weight="400">46.23</text>
+<rect x="40" y="465" width="388" height="254" rx="14" fill="white"/>
+<text x="58" y="505" font-size="22" font-weight="700">Mixed · tokens/s</text>
+<rect x="58" y="531" width="235.766" height="23" rx="3" fill="#738596"/>
+<text x="318" y="550" font-size="19" font-weight="400">457.16</text>
+<rect x="58" y="574" width="244.000" height="23" rx="3" fill="#a0adbd"/>
+<text x="318" y="593" font-size="19" font-weight="400">473.12</text>
+<rect x="58" y="617" width="236.304" height="23" rx="3" fill="#006f66"/>
+<text x="318" y="636" font-size="19" font-weight="400">458.20</text>
+<rect x="58" y="660" width="237.817" height="23" rx="3" fill="#23a695"/>
+<text x="318" y="679" font-size="19" font-weight="400">461.13</text>
+<rect x="450" y="465" width="388" height="254" rx="14" fill="white"/>
+<text x="468" y="505" font-size="22" font-weight="700">Six requests · tokens/s</text>
+<rect x="468" y="531" width="242.841" height="23" rx="3" fill="#738596"/>
+<text x="728" y="550" font-size="19" font-weight="400">722.32</text>
+<rect x="468" y="574" width="244.000" height="23" rx="3" fill="#a0adbd"/>
+<text x="728" y="593" font-size="19" font-weight="400">725.76</text>
+<rect x="468" y="617" width="242.723" height="23" rx="3" fill="#006f66"/>
+<text x="728" y="636" font-size="19" font-weight="400">721.96</text>
+<rect x="468" y="660" width="239.054" height="23" rx="3" fill="#23a695"/>
+<text x="728" y="679" font-size="19" font-weight="400">711.05</text>
+<rect x="860" y="465" width="388" height="254" rx="14" fill="white"/>
+<text x="878" y="505" font-size="22" font-weight="700">Nine requests TTFT p95 · ms</text>
+<rect x="878" y="531" width="244.000" height="23" rx="3" fill="#738596"/>
+<text x="1138" y="550" font-size="19" font-weight="400">1,714.70</text>
+<rect x="878" y="574" width="215.839" height="23" rx="3" fill="#a0adbd"/>
+<text x="1138" y="593" font-size="19" font-weight="400">1,516.80</text>
+<rect x="878" y="617" width="234.987" height="23" rx="3" fill="#006f66"/>
+<text x="1138" y="636" font-size="19" font-weight="400">1,651.36</text>
+<rect x="878" y="660" width="214.336" height="23" rx="3" fill="#23a695"/>
+<text x="1138" y="679" font-size="19" font-weight="400">1,506.24</text>
+<text x="45" y="774" font-size="20" font-weight="400">Medians of per-batch metrics. Each panel starts at zero. Gaps measure SSE arrivals. Peak running count = 6.</text>
+</g></svg>

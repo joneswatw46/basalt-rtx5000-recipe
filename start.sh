@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-case "${PROFILE:-baseline}" in
+PROFILE=${PROFILE:-edge}
+case "$PROFILE" in
+  edge) default_dir="$here/basalt-edge" ;;
   baseline) default_dir="$here/basalt" ;;
   interleave) default_dir="$here/basalt-interleave" ;;
   adaptive) default_dir="$here/basalt-adaptive" ;;
   wake) default_dir="$here/basalt-wake" ;;
   upstream10) default_dir="$here/basalt-upstream10" ;;
   wake10) default_dir="$here/basalt-wake10" ;;
-  *) echo "PROFILE must be baseline, interleave, adaptive, wake, upstream10 or wake10" >&2; exit 2 ;;
+  *) echo "PROFILE must be edge, baseline, interleave, adaptive, wake, upstream10 or wake10" >&2; exit 2 ;;
 esac
 src=${BASALT_DIR:-"$default_dir"}
 model=$(realpath -- "${MODEL:?Set MODEL to a .basalt file}")
@@ -17,7 +19,7 @@ key=$(realpath -- "${KEY_FILE:?Set KEY_FILE to a private API key file}")
 cd "$src"
 export BASALT_MISTRAL5_AGENT_CHECKS=1 OPENBLAS_NUM_THREADS=1
 extra=()
-if [[ ${PROFILE:-baseline} != upstream10 ]]; then
+if [[ $PROFILE != upstream10 ]]; then
   extra+=(--kv-pool full)
 fi
 case "${1:-serve}" in

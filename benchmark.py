@@ -48,13 +48,28 @@ def replay(folder, streams=None):
     return results
 
 
+def warmup(stream):
+    for i in range(6):
+        name = f"warm{i}"
+        stream.run(name, 6)
+        rows = json.loads(Path(name + ".batch").read_text())["rows"]
+        if len(rows) != 6 or any(
+            r["index"] != j or not r["done"] or r["error"] or r["finish"] != "length"
+            or r["usage"]["completion_tokens"] != 256 or r["limit"] != 256
+            or r["usage"]["prompt_tokens_details"]["cached_tokens"] != 0
+            for j, r in enumerate(rows)
+        ):
+            raise ValueError(f"{name}: warm-up failed or reused a prefix")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--out", type=Path, help="new results directory, one cold-cache trial")
     mode.add_argument("--replay", type=Path, help="read six existing .batch files offline")
+    mode.add_argument("--warmup-only", type=Path, help="six unmeasured six-stream batches in a new directory")
     args = parser.parse_args()
-    if args.out:
+    if args.out or args.warmup_only:
         os.umask(0o077)
         if not os.getenv("KEY_FILE"):
             parser.error("set KEY_FILE to the server API key file")
@@ -62,11 +77,14 @@ def main():
         state = stream.status()
         if state["running"] or state["queued"]:
             parser.error("server is busy")
-        folder = args.out.resolve()
+        folder = (args.out or args.warmup_only).resolve()
         folder.mkdir(parents=True, exist_ok=False)
         original = Path.cwd()
         try:
             os.chdir(folder)
+            if args.warmup_only:
+                warmup(stream)
+                return
             for name, count in CASES.items():
                 stream.run(name, count, name == "mixed")
         finally:
