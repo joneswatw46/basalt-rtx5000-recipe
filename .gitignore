@@ -6,6 +6,8 @@
 /basalt-interleave/
 /basalt-adaptive/
 /basalt-wake/
+/basalt-wake10/
+/basalt-upstream10/
 __pycache__/
 *.request
 *.sse

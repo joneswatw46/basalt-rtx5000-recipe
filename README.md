@@ -1,8 +1,42 @@
-# Basalt 0.9.0 on a single RTX PRO 5000 72 GB
+# Basalt 0.10.0 and 0.9.0 on a single RTX PRO 5000 72 GB
 
 A source patch and launch recipe for **NemoChonk Nano 95B A7B MXFP4-MTP** on Linux. This independent build serves six slots at a 262,144-token context limit with FP8 KV, dynamic vision and four speculative steps. One request at a time also worked at larger context limits in separate runs.
 
 ![Median two-turn task time, 28.99 seconds on 0.8.0 custom and 26.12 seconds on 0.9.0 custom. Three passes on each build.](figures/latency.png)
+
+## Wake on Basalt 0.10.0
+
+**Use `wake10` to try the new upstream base.** The default build remains unchanged. [Wake 0.10](wake-v0.10.0.patch) applies directly to [v0.10.0](https://github.com/jesdga95/basalt/tree/a4cfc94f798402d9895a55a68fdd3fafcc6ec429). It keeps full KV reservations, Wake admission scheduling and the optional agent checks. Upstream now supplies SDSA acceleration and adjacent-image handling. The patched Git tree is `1854fb97fb5962f6acece5f88cc048410af4141d`.
+
+From this checkout, install the prerequisites under Default build and set MODEL and KEY_FILE as described under Start a local server. Use a separate checkout directory for each profile. With BASALT_DIR unset, the scripts select one automatically.
+
+```bash
+unset BASALT_DIR
+export PROFILE=wake10
+./build.sh
+./start.sh
+```
+
+In a second terminal, use the same KEY_FILE and run `python3 benchmark.py --out benchmark-01`. To compare, stop the server and repeat with `PROFILE=upstream10` (stock 0.10.0) or `PROFILE=wake` (Wake 0.9.0). Use a fresh results directory each time.
+
+![Wake 0.10 reduced the short chat wait to 797 ms versus 2969 ms on stock 0.10. Mixed p99 rose to 45.5 ms.](figures/wake10.png)
+
+We rotated AFB, FBA, BAF with a fresh process per trial. A is Wake 0.9, F is stock 0.10 and B is Wake 0.10. The same GPU, weights, FP8 KV, four speculative steps, dynamic vision and six slots were used throughout. Stock uses the upstream shared KV budget because it rejects `--kv-pool full`. Both Wake builds reserve full capacity. All three use a 262,144-token context limit. The server templates also differ. These measurements compare complete profiles and cannot isolate the effect of a single change.
+
+| Requests | Peak running | Wake 0.9 tok/s | Stock 0.10 tok/s | Wake 0.10 tok/s |
+|---|---|---|---|---|
+| 1 | 1 | 320.7 | 315.9 | 311.0 |
+| 2 | 2 | 463.7 | 465.6 | 456.5 |
+| 4 | 4 | 599.4 | 594.1 | 586.2 |
+| 6 | 6 | 709.4 | 691.1 | 692.5 |
+| 9 | 6 | 542.6 | 509.8 | 515.3 |
+| Mixed | 6 | 444.8 | 448.5 | 438.0 |
+
+The benchmark ran after retrieval, coding and vision checks. Measured streams had zero prefix cache hits, stream errors or KV preemptions. The chart shows medians of three trials. The worst ongoing gap covers the four streams already generating when the long input arrived. At nine requests the nearest-rank p95 TTFT was 1,505 / 1,590 / 1,868 ms in A / F / B order. This is the slowest start in each batch and includes queueing and prefill. Separate queue time and concurrent engine timings were unavailable.
+
+Both Wake profiles passed all 24 multi-image tool checks. Stock passed 15, returned text instead of a required tool call three times and skipped the remaining six after those failures. Every profile passed the two-turn task three times (105 then 209 cases with the actual first response). Wake 0.10 took 13.60–31.26 seconds including grading. Its median exceeded Wake 0.9, so it did not meet the speed criterion for replacement.
+
+[54 batches](data/wake10-batches.csv) · [252 streams](data/wake10-streams.csv) · [18 coding turns](data/wake10-coding.csv)
 
 ## Benchmark script
 
@@ -21,7 +55,7 @@ Each live run creates a new directory and submits 28 requests in six batches (1,
 - `streams.csv` gives per-request input and output tokens, event counts, latency percentiles, largest pause and effective tokens/s. An SSE event can carry multiple tokens. TTFT starts at client send and includes queueing and prefill.
 - Keep raw requests, SSE traces and batch files local. A truncated stream or invalid overlap fails the run. Cache hits, preemptions or unexpected peak concurrency produce a nonzero exit after the summary is saved. GPU memory and isolated engine timings require separate instrumentation.
 
-## Build
+## Default build (0.9.0)
 
 Use a Linux x86-64 Blackwell host with CUDA Toolkit 13.0, a compatible driver, GCC 13, CMake 3.30 or newer, Ninja, Git, Bash and uv. Keep enough system RAM for expert offload. The test host had about 111 GiB of usable system RAM. The weights occupy 59,214,119,861 bytes. Supply your own compatible Basalt model and follow its license.
 
